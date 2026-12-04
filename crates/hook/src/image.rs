@@ -558,18 +558,8 @@ unsafe fn swap_code(
    let failed = {
       let _others = Suspended::others(restore.first().map_or(0, |&(page, _)| page))?;
       match edit_code_pages(restore, protect, invalidate, |undo| {
-         if undo {
-            for (&(slot, _), &value) in writes.iter().zip(&previous) {
-               // SAFETY: recovery made all patched slots writable again.
-               unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.store(value, Ordering::Release);
-            }
-         } else {
-            for &(slot, value) in writes {
-               // SAFETY: allocation is finished and the aligned slot is writable.
-               let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
-               previous.push(slot.swap(value, Ordering::AcqRel));
-            }
-         }
+         // SAFETY: the page editor makes each slot writable before invoking the callback.
+         unsafe { edit_code_words(writes, &mut previous, undo) };
       }) {
          Ok(()) => None,
          Err(CodeEditFailure::Recovered { page, status }) => Some((page, status)),
@@ -590,6 +580,29 @@ unsafe fn swap_code(
          addr: page,
          source: std::io::Error::other(format!("vm_protect returned {status}; patch rolled back")),
       }),
+   }
+}
+
+/// Applies ordered code writes, or undoes them using the saved values.
+///
+/// # Safety
+///
+/// The slots are aligned and writable. `previous` has room for every write
+/// on apply and holds every saved value on undo.
+#[cfg(target_vendor = "apple")]
+unsafe fn edit_code_words(writes: &[(usize, usize)], previous: &mut Vec<usize>, undo: bool) {
+   if undo {
+      // A repeated slot must end at its first saved value.
+      for (&(slot, _), &value) in writes.iter().zip(previous.iter()).rev() {
+         // SAFETY: recovery made all patched slots writable again.
+         unsafe { AtomicUsize::from_ptr(slot as *mut usize) }.store(value, Ordering::Release);
+      }
+   } else {
+      for &(slot, value) in writes {
+         // SAFETY: allocation is finished and the aligned slot is writable.
+         let slot = unsafe { AtomicUsize::from_ptr(slot as *mut usize) };
+         previous.push(slot.swap(value, Ordering::AcqRel));
+      }
    }
 }
 
@@ -2330,6 +2343,41 @@ mod tests {
          assert_eq!(perms.get(), final_pages);
          assert_eq!(word.get(), final_word);
       }
+   }
+
+   #[cfg(target_vendor = "apple")]
+   #[test]
+   fn mach_code_rollback_restores_the_original_value_of_a_repeated_slot() {
+      let word = AtomicUsize::new(1);
+      let slot = word.as_ptr().addr();
+      let writes = [(slot, 2), (slot, 3)];
+      let mut previous = Vec::with_capacity(writes.len());
+      let mut restore_attempts = 0;
+
+      let result = edit_code_pages(
+         &[(slot, libc::PROT_READ | libc::PROT_EXEC)],
+         |_, protection| {
+            if protection & libc::PROT_EXEC == 0 {
+               return 0;
+            }
+            restore_attempts += 1;
+            if restore_attempts == 1 {
+               assert_eq!(word.load(Ordering::Acquire), 3);
+               return 2;
+            }
+            0
+         },
+         |_| {},
+         |undo| {
+            // SAFETY: the fixture's atomic word is aligned and remains writable.
+            unsafe { edit_code_words(&writes, &mut previous, undo) };
+         },
+      );
+
+      assert_eq!(result, Err(CodeEditFailure::Recovered { page: slot, status: 2 }));
+      assert_eq!(restore_attempts, 2);
+      assert_eq!(previous, [1, 2]);
+      assert_eq!(word.load(Ordering::Acquire), 1);
    }
 
    // `mov w0, #1; ret` on a 16 KB page of its own, since the page loses
