@@ -1551,8 +1551,9 @@ declare namespace Phoenix {
   interface Layout {
     /// Adds a rule for a named surface. The newest registration wins, and
     /// updating a registration keeps its place. Remove or unload it to restore
-    /// the previous rule. An unavailable target returns undefined.
-    set<K extends keyof LayoutTargets>(target: K, rule: LayoutTargets[K]): LayoutRemover<LayoutTargets[K]> | undefined;
+    /// the previous rule. An unavailable target returns a no-op handle.
+    set<K extends keyof LayoutTargets>(target: K, rule: LayoutTargets[K]): LayoutRemover<LayoutTargets[K]>;
+    status(target: keyof LayoutTargets): "ready" | "unavailable";
   }
 
   interface PageButton {

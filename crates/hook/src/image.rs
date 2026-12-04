@@ -384,6 +384,12 @@ impl Image<'static> {
                         let (addr, size) = (word_at(section + 32), word_at(section + 40));
                         push(addr, size, flags & INSTRUCTIONS != 0, false);
                      }
+                     // SAFETY: dyld reported this mapped Mach-O header.
+                     if let Some((addr, len)) =
+                        unsafe { mach_text_padding(base, command, vmaddr, vmsize) }
+                     {
+                        push(addr, len, false, false);
+                     }
                   } else if readable {
                      let writable = initprot & libc::PROT_WRITE != 0
                         && !READ_ONLY_AFTER_FIXUPS.contains(&name_at(command + 8));
@@ -460,6 +466,33 @@ impl Image<'static> {
       // SAFETY: forwarded from the caller, and `restore` holds each slot's
       // page.
       unsafe { swap_protected(writes, page_size, &restore) }
+   }
+}
+
+/// Returns file-backed padding between the load commands and the first
+/// section in `__TEXT`. It is readable data for scanning and patch checks.
+#[cfg(target_vendor = "apple")]
+unsafe fn mach_text_padding(
+   base: usize,
+   command: usize,
+   vmaddr: usize,
+   vmsize: usize,
+) -> Option<(usize, usize)> {
+   // SAFETY: the caller has a dyld-validated LC_SEGMENT_64 and its header.
+   unsafe {
+      let name = slice::from_raw_parts((command + 8) as *const u8, 16);
+      let word_at = |at: usize| std::ptr::read_unaligned(at as *const usize);
+      if !name.starts_with(b"__TEXT\0") || word_at(command + 40) != 0 {
+         return None;
+      }
+      let sections = std::ptr::read_unaligned((command + 64) as *const u32) as usize;
+      let first = (0..sections)
+         .map(|i| word_at(command + 72 + i * 80 + 32))
+         .min()?;
+      let len = std::ptr::read_unaligned((base + 20) as *const u32) as usize;
+      let start = vmaddr + 32 + len;
+      let length = first.checked_sub(start)?;
+      (length > 0 && first <= vmaddr + vmsize).then_some((start, length))
    }
 }
 
@@ -1211,6 +1244,21 @@ impl Image<'static> {
       prefix: &[u8],
       detour: usize,
    ) -> Result<usize, crate::Error> {
+      let (target, patch) = self.prepare_call(site, prefix, detour)?;
+      // SAFETY: forwarded from the caller.
+      unsafe { self.write_code(site, &patch) }?;
+      Ok(target)
+   }
+
+   /// Builds an executable call island and returns the original target and
+   /// replacement bytes. The caller applies the bytes separately.
+   #[cfg(x86_desktop)]
+   pub fn prepare_call(
+      &self,
+      site: usize,
+      prefix: &[u8],
+      detour: usize,
+   ) -> Result<(usize, Vec<u8>), crate::Error> {
       /// `call rel32`.
       const CALL: u8 = 0xE8;
       const CALL_LEN: usize = 5;
@@ -1268,9 +1316,7 @@ impl Image<'static> {
       let mut patch = vec![CALL];
       patch.extend(rel.to_le_bytes());
       patch.resize(len, NOP);
-      // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(site, &patch) }?;
-      Ok(target)
+      Ok((target, patch))
    }
 }
 

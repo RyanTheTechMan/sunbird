@@ -152,7 +152,7 @@ impl DesktopAction<'_> {
    }
 }
 
-fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+pub(super) fn noop_handle<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
    let remove = Function::new(ctx.clone(), || {})?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
    remove.set("close", Function::new(ctx.clone(), || {})?)?;

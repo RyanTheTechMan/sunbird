@@ -43,57 +43,86 @@ pub fn supported() -> bool {
    READY.load(Ordering::Acquire)
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   if !focused_stream::supports_platform(Isa::HOST, image.format) {
-      return;
-   }
-   if !gpui::supports_push_any() {
-      log::warn!("focused stream: GPUI element builders unavailable");
-      return;
-   }
-   let stage = match crate::located::get("focused_stream::geometry_ready", || {
-      focused_stream::geometry_ready(ix)
-   }) {
-      Ok(site) => site,
-      Err(err) => {
-         log::warn!("focused stream: stage geometry unavailable: {err}");
-         return;
-      },
-   };
-   let path = match crate::located::get("focused_stream::inline_path", || {
-      focused_stream::inline_path(ix)
-   }) {
-      Ok(func) => func,
-      Err(err) => {
-         log::warn!("focused stream: primary inline path unavailable: {err}");
-         return;
-      },
-   };
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   let installed = arm64::install(image, stage, path);
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-   if installed {
-      arm64::install_overlays(image, ix);
-   }
-   #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-   let installed = cross_platform::install(image, stage, path);
-   #[cfg(all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64"))]
-   if installed {
-      cross_platform::install_overlays(image, ix);
-   }
-   #[cfg(not(any(
-      all(target_os = "macos", target_arch = "aarch64"),
-      all(any(target_os = "windows", target_os = "linux"), target_arch = "x86_64")
-   )))]
-   let installed = {
-      let _ = (image, stage, path);
-      false
-   };
-   READY.store(installed, Ordering::Release);
-   if installed {
-      log::info!("focused stream: stage {stage:#x}, inline tile {:#x}", path.entry);
+pub fn status() -> &'static str {
+   if supported() {
+      "ready"
+   } else {
+      "unavailable"
    }
 }
+
+pub const fn supports_image(image: &Image<'_>) -> bool {
+   focused_stream::supports_platform(Isa::HOST, image.format)
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
+struct Sites {
+   stage: usize,
+   tile: focused_stream::InlinePath,
+   name: usize,
+   badge: usize,
+   zoom: usize,
+   strip: focused_stream::MemberStripPath,
+}
+
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
+   #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
+   {
+      if !supports_image(image) {
+         return Err("no focused call adapter for this platform".to_owned());
+      }
+      if !gpui::supports_push_any() {
+         return Err("focused stream: GPUI element builders unavailable".to_owned());
+      }
+      let stage = crate::located::get("focused_stream::geometry_ready_v2", || {
+         focused_stream::geometry_ready(ix)
+      })?;
+      // Use new keys for these locators because earlier builds cached misses.
+      let tile = crate::located::get("focused_stream::inline_call_v2", || {
+         focused_stream::inline_path(ix)
+      })?;
+      focused_stream::verify_abi(image, Isa::HOST, stage, tile)?;
+      let name = crate::located::get("focused_stream::name_bottom", || {
+         focused_stream::name_bottom(ix)
+      })?;
+      let sites = Sites {
+         stage,
+         tile,
+         name,
+         badge: crate::located::get("focused_stream::name_badge_after", || {
+            focused_stream::name_badge_after(ix, name)
+         })?,
+         zoom: crate::located::get("focused_stream::zoom_lift_v2", || {
+            focused_stream::zoom_lift(ix)
+         })?,
+         // Recheck the Linux GOT target even if the former locator succeeded.
+         strip: crate::located::get("focused_stream::member_strip_call", || {
+            focused_stream::member_strip_path(ix)
+         })?,
+      };
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      arm64::install(image, &sites)?;
+      #[cfg(x86_desktop)]
+      cross_platform::install(image, &sites)?;
+      overlays::READY.store(true, Ordering::Release);
+      READY.store(true, Ordering::Release);
+      log::info!(
+         "focused stream: stage {stage:#x}, inline tile call {:#x}",
+         sites.tile.call_site
+      );
+      Ok(())
+   }
+   #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop)))]
+   {
+      let _ = (image, ix);
+      Err("no focused call adapter for this platform".to_owned())
+   }
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
+mod install;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
+use install::CodeEdit;
 
 /// A snapshot copied by the stage shim before Phoenix builds the focused tile.
 #[repr(C)]
@@ -881,17 +910,28 @@ mod tests {
       let context = Context::full(&runtime).unwrap();
       context.with(|ctx| {
          let globals = ctx.globals();
-         globals.set("zoom", crate::js::ui::desktop_ui_object(&ctx, "zoom").unwrap()).unwrap();
-         globals.set("custom", crate::js::ui::desktop_ui_object(&ctx, "custom").unwrap()).unwrap();
+         let generation = std::rc::Rc::new(Cell::new(1));
+         let load = std::rc::Rc::clone(&generation);
+         let zoom = crate::js::test_layout_object(&ctx, "zoom", |_| true).unwrap();
+         let custom = crate::js::test_layout_object(&ctx, "custom", move |_| load.get() == 1).unwrap();
+         globals.set("zoom", zoom).unwrap();
+         globals.set("custom", custom).unwrap();
+         let disable = std::rc::Rc::clone(&generation);
+         globals.set("replaceLoad", rquickjs::Function::new(ctx.clone(), move || disable.set(2)).unwrap()).unwrap();
          let evaluate = |code: &str| ctx.eval::<(), _>(code).catch(&ctx).unwrap();
-         evaluate("if (zoom.layout.set('call.focusedStream', {relativeTo: 'call'}) !== undefined) throw Error('unsupported');");
+         evaluate(r"
+            if (zoom.status('call.focusedStream') !== 'unavailable') throw Error('unsupported');
+            const unsupported = zoom.set('call.focusedStream', {});
+            unsupported.update({});
+            unsupported();
+         ");
          READY.store(true, Ordering::Release);
          evaluate(r"
             const target = 'call.focusedStream';
-            const base = zoom.layout.set(target, {relativeTo: 'call'});
+            const base = zoom.set(target, {relativeTo: 'call'});
             let other;
             function move() {
-               other = custom.layout.set(target, {relativeTo: 'call', inset: {left: '50%', top: 16}});
+               other = custom.set(target, {relativeTo: 'call', inset: {left: '50%', top: 16}});
             }
             move();
             base.update({relativeTo: 'stage', inset: {bottom: 8}});
@@ -899,7 +939,7 @@ mod tests {
             try { other.update({relativeTo: 'call', inset: {left: NaN}}); }
             catch (error) { rejected = error instanceof TypeError; }
             if (!rejected) throw Error('invalid inset');
-            if (custom.layout.set('unrecognized-surface', {}) !== undefined) throw Error('unknown target');
+            custom.set('unrecognized-surface', {})();
          ");
          let geometry = Geometry {
             width: 1200.0,
@@ -932,6 +972,12 @@ mod tests {
          assert_eq!(current(f32::NAN), None);
          evaluate("move();");
          crate::js::unload(&ctx, "custom");
+         evaluate(r"
+            other.update({relativeTo: 'call'});
+            custom.set(target, {get relativeTo() { replaceLoad(); return 'call'; }});
+            move();
+         ");
+         assert_eq!(generation.get(), 2);
          assert_eq!(current(1.0).unwrap().height, 792.0);
          evaluate("base.update({relativeTo: 'call'});");
          assert_eq!(current(1.0).unwrap().height, 1000.0);
@@ -944,7 +990,7 @@ mod tests {
          assert_eq!(view.overlay_bottom_inset, 72.0);
          assert_eq!(view.zoom_lift.apply(72.0), 60.0);
          evaluate(r"
-            const participant = zoom.layout.set('call.focusedParticipant', {
+            const participant = zoom.set('call.focusedParticipant', {
                relativeTo: 'call', inset: {bottom: 72}, memberRowTopFromCallBottom: 200,
             });
             participant.update({

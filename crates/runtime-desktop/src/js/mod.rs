@@ -3,6 +3,8 @@
 
 pub mod commands;
 pub mod fonts;
+#[cfg(test)]
+pub(crate) use layout::object_for_load as test_layout_object;
 mod layout;
 pub mod native;
 pub mod themes;

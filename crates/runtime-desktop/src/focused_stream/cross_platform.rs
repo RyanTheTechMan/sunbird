@@ -6,11 +6,12 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::focused_stream::{self, InlinePath};
+
 
 use super::{
-   MEMBER_STRIP_ORIGINAL, MEMBER_STRIP_RETURN, SPACER_ORIGINAL, STAGE_ORIGINAL, arm_spacer,
-   capture_member_strip, overlays, place_tile, prepare, take_viewport,
+   CodeEdit, MEMBER_STRIP_ORIGINAL, MEMBER_STRIP_RETURN, SPACER_ORIGINAL, STAGE_ORIGINAL, Sites,
+   arm_spacer, capture_member_strip, install::Transaction, overlays, place_tile, prepare,
+   take_viewport,
 };
 use crate::gpui::RawAnyElement;
 
@@ -20,134 +21,42 @@ type TileFn = unsafe extern "C" fn(
 ) -> *mut RawAnyElement;
 
 static TILE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static PRIMARY_RETURN: AtomicUsize = AtomicUsize::new(0);
 static NAME_BOTTOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NAME_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ZOOM_LIFT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn install(image: &Image<'static>, stage: usize, path: InlinePath) -> bool {
-   #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-   let geometry_guard = image.read(stage, 6) == Some(&[0x41, 0xb7, 0x02, 0x45, 0x84, 0xed][..]) // mov r15b, 2; test r13b, r13b
-      && has(image, stage - 0x500, 0x500, &[0xf3, 0x0f, 0x10, 0xbd, 0x58, 0x04, 0x00, 0x00]) // raw height -> xmm7
-      && has(image, stage - 0x500, 0x500, &[0xf3, 0x44, 0x0f, 0x10, 0x85, 0x50, 0x04, 0x00, 0x00]) // width -> xmm8
-      && has(image, stage - 0x500, 0x500, &[0xf3, 0x44, 0x0f, 0x58, 0xcf]) // usable height -> xmm9
-      && image.read(stage - 0x2b, 5) == Some(&[0x66, 0x44, 0x0f, 0x6e, 0xfe][..]) // animation sample -> xmm15
-      && image.read(stage + 0x75, 5) == Some(&[0xf3, 0x45, 0x0f, 0x5e, 0xf4][..]) // divide by aspect in xmm12
-      && image.read(stage + 0x103, 8) == Some(&[0xf3, 0x0f, 0x10, 0x8d, 0xf0, 2, 0, 0][..]); // member row top
-   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-   let geometry_guard = image.read(stage, 6) == Some(&[0x41, 0xb6, 0x02, 0x45, 0x84, 0xed][..]) // mov r14b, 2; test r13b, r13b
-      && has(image, stage - 0x600, 0x600, &[0x0f, 0x29, 0x44, 0x24, 0x70]) // raw width saved
-      && has(image, stage - 0x600, 0x600, &[0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x08]) // raw height saved
-      && has(image, stage - 0x600, 0x600, &[0xf3, 0x0f, 0x58, 0xc2, 0xf3, 0x0f, 0x11, 0x44, 0x24, 0x28]) // usable height
-      && image.read(stage - 0x143, 10) == Some(&[0xf3, 0x0f, 0x5d, 0xc1, 0xf3, 0x0f, 0x11, 0x44, 0x24, 0x30][..]) // save animation sample
-      && image.read(stage - 0x118, 6) == Some(&[0xf3, 0x0f, 0x5e, 0x44, 0x24, 0x10][..]) // divide by saved aspect
-      && image.read(stage - 0x4a4, 5) == Some(&[0x48, 0x89, 0x5c, 0x24, 0x38][..]) // save the focused tile
-      && image.read(stage + 0x138, 6) == Some(&[0xf3, 0x0f, 0x10, 0x44, 0x24, 0x34][..]) // member row top
-      && image.read(stage + 0x36a, 5) == Some(&[0x48, 0x8b, 0x5c, 0x24, 0x38][..]); // restore the focused tile
-
-   #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-   let tile_guard = image.read(path.entry, 9) == Some(&[0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec][..])
-      && has(image, path.entry, 0x50, &[0xf3, 0x0f, 0x10, 0x85, 0x90, 0, 0, 0]) // Win64 stack height
-      && image.read(path.spacer + 0x11d, 7) == Some(&[0x48, 0x8d, 0x85, 0xf4, 0x02, 0, 0][..]) // member toggle y slot
-      && image.read(path.return_to - 0x10, 7) == Some(&[0x4c, 0x8b, 0x85, 0x48, 4, 0, 0][..]); // focused tile argument
-   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-   let tile_guard = image.read(path.entry, 12) == Some(&[0x55, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x68, 0x89, 0xcd][..])
-      && has(image, path.entry, 0x40, &[0x44, 0x88, 0x40, 0x12]) // fifth integer argument is a byte flag
-      && image.read(path.spacer + 0xec, 8) == Some(&[0x48, 0x8d, 0x8c, 0x24, 0xb4, 0, 0, 0][..]) // member toggle y slot
-      && image.read(path.return_to - 0x1b, 3) == Some(&[0x48, 0x89, 0xda][..]); // focused tile argument
-
-   if !geometry_guard || !tile_guard {
-      log::warn!("focused stream: x86 viewer ABI guard failed");
-      return false;
+pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), String> {
+   let (target, replacement) = image
+      .prepare_call(sites.tile.call_site, &[], tile_detour as *const () as usize)
+      .map_err(|err| err.to_string())?;
+   if target != sites.tile.entry {
+      return Err("focused stream: verified call no longer targets the tile wrapper".to_owned());
    }
-
-   // SAFETY: install runs before the renderer. The guards above establish the
-   // mid-function frame slots and arguments for this target's ABI.
-   let Some(stage_orig) = (unsafe {
-      crate::hook::<usize>(image, stage, stage_shim as *const () as usize, "focused stream stage")
-   }) else {
-      return false;
-   };
-   STAGE_ORIGINAL.store(stage_orig, Ordering::Release);
-   // SAFETY: the locator verified the spacer load immediately upstream of the main tile.
-   let Some(spacer_orig) = (unsafe {
-      crate::hook::<usize>(image, path.spacer, spacer_shim as *const () as usize, "focused stream spacer")
-   }) else { return false };
-   SPACER_ORIGINAL.store(spacer_orig, Ordering::Release);
-   PRIMARY_RETURN.store(path.return_to, Ordering::Release);
-   // SAFETY: the checked wrapper ABI is unchanged by the caller gate.
-   let Some(tile_orig) = (unsafe {
-      crate::hook::<usize>(image, path.entry, tile_shim as *const () as usize, "focused stream tile")
-   }) else {
-      return false;
-   };
-   TILE_ORIGINAL.store(tile_orig, Ordering::Release);
-   true
-}
-
-pub(super) fn install_overlays(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let locate = || -> Result<(usize, usize), String> {
-      let name = crate::located::get("focused_stream::name_bottom", || focused_stream::name_bottom(ix))?;
-      let zoom = crate::located::get("focused_stream::zoom_lift", || focused_stream::zoom_lift(ix))?;
-      Ok((name, zoom))
-   };
-   let (name, zoom) = match locate() {
-      Ok(sites) => sites,
-      Err(error) => {
-         log::warn!("focused stream: overlay positioning unavailable: {error}");
-         return;
-      },
-   };
-   let badge = crate::located::get("focused_stream::name_badge_after", || {
-      focused_stream::name_badge_after(ix, name)
-   });
-   // SAFETY: the locator verified the focused stream name bottom setter.
-   let Some(name_orig) = (unsafe {
-      crate::hook::<usize>(image, name, name_bottom_shim as *const () as usize, "focused stream name inset")
-   }) else { return };
-   NAME_BOTTOM_ORIGINAL.store(name_orig, Ordering::Release);
-   // SAFETY: the locator verified the live scalar argument at the native lift site.
-   let Some(zoom_orig) = (unsafe {
-      crate::hook::<usize>(image, zoom, zoom_lift_shim as *const () as usize, "focused stream zoom lift")
-   }) else { return };
-   ZOOM_LIFT_ORIGINAL.store(zoom_orig, Ordering::Release);
-   overlays::READY.store(true, Ordering::Release);
-   log::info!("focused stream: name inset {name:#x}, zoom lift {zoom:#x}");
-   let badge = match badge {
-      Ok(badge) => badge,
-      Err(error) => {
-         log::warn!("focused stream: independent name badge positioning unavailable: {error}");
-         return;
-      },
-   };
-   // SAFETY: the locator verified the native margin setter's owned Div input.
-   let Some(badge_orig) = (unsafe {
-      crate::hook::<usize>(image, badge, name_badge_shim as *const () as usize, "focused stream name badge")
-   }) else { return };
-   NAME_BADGE_ORIGINAL.store(badge_orig, Ordering::Release);
-   log::info!("focused stream: name badge {badge:#x}");
-   let path = crate::located::get("focused_stream::member_strip_path", || focused_stream::member_strip_path(ix));
-   let path = match path {
-      Ok(path) => path,
-      Err(error) => {
-         log::warn!("focused stream: member overlay avoidance unavailable: {error}");
-         return;
-      },
-   };
-   // SAFETY: the locator verified the row frame, tile dimensions and count.
-   if let Some(original) = unsafe {
-      crate::hook::<usize>(image, path.geometry, member_strip_shim as *const () as usize, "focused member strip")
-   } {
-      MEMBER_STRIP_ORIGINAL.store(original, Ordering::Release);
-      MEMBER_STRIP_RETURN.store(path.return_to, Ordering::Release);
-      log::info!("focused stream: member strip dimensions {:#x}", path.geometry);
+   let tile = CodeEdit::new(image, sites.tile.call_site, replacement)?;
+   let entries = [
+      (sites.stage, stage_shim as extern "C" fn(), &STAGE_ORIGINAL),
+      (sites.tile.spacer, spacer_shim, &SPACER_ORIGINAL),
+      (sites.name, name_bottom_shim, &NAME_BOTTOM_ORIGINAL),
+      (sites.zoom, zoom_lift_shim, &ZOOM_LIFT_ORIGINAL),
+      (sites.badge, name_badge_shim, &NAME_BADGE_ORIGINAL),
+      (
+         sites.strip.geometry,
+         member_strip_shim,
+         &MEMBER_STRIP_ORIGINAL,
+      ),
+   ];
+   if entries.iter().any(|(site, ..)| !image.is_code(*site)) {
+      return Err("focused stream: a hook site is outside executable code".to_owned());
    }
-}
-
-fn has(image: &Image<'_>, start: usize, len: usize, pattern: &[u8]) -> bool {
-   image
-      .read(start, len)
-      .is_some_and(|bytes| bytes.windows(pattern.len()).any(|window| window == pattern))
+   let mut transaction = Transaction::new(image);
+   for (site, shim, original) in entries {
+      original.store(transaction.hook(site, shim)?, Ordering::Release);
+   }
+   MEMBER_STRIP_RETURN.store(sites.strip.return_to, Ordering::Release);
+   TILE_ORIGINAL.store(target, Ordering::Release);
+   transaction.write(tile)?;
+   transaction.commit();
+   Ok(())
 }
 
 // The guarded renderer already has an aligned stack. The extra space leaves
@@ -345,22 +254,6 @@ extern "C" fn zoom_lift_shim() {
    hook_frame!(overlays::place_zoom, ZOOM_LIFT_ORIGINAL, "lea rdi, [rsp + 0x70]", "mov rsi, [rsp + 0x38]");
 }
 
-#[unsafe(naked)]
-extern "C" fn tile_shim() {
-   core::arch::naked_asm!(
-      // r11 is caller-saved and is not a parameter in either ABI.
-      "mov r11, [rip + {return_to}]",
-      "cmp [rsp], r11",
-      "jne 2f",
-      "jmp {detour}",
-      "2:",
-      "jmp qword ptr [rip + {original}]",
-      return_to = sym PRIMARY_RETURN,
-      detour = sym tile_detour,
-      original = sym TILE_ORIGINAL,
-   );
-}
-
 unsafe extern "C" fn tile_detour(
    sret: *mut RawAnyElement,
    tile: *mut c_void,
@@ -373,14 +266,14 @@ unsafe extern "C" fn tile_detour(
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
    let address = TILE_ORIGINAL.load(Ordering::Acquire);
-   // SAFETY: the caller gate runs after installation and this is the wrapper's trampoline.
+   // SAFETY: the call site was verified and holds the original wrapper's address.
    let original = unsafe { std::mem::transmute::<usize, TileFn>(address) };
    let viewport = take_viewport();
    let (width, height) = viewport.map_or((width, height), |view| (view.rect.width, view.rect.height));
    // SAFETY: both ABIs place the two floats and six remaining inputs in
    // Phoenix's observed registers and stack slots.
    let out = overlays::render_tile(viewport, || {
-      // SAFETY: the caller gate selects the verified wrapper with this live ABI.
+      // SAFETY: the original wrapper has this live ABI.
       unsafe { original(sret, tile, state, width, height, mode, flags, window, cx) }
    });
    if let Some(viewport) = viewport {

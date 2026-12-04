@@ -1,5 +1,8 @@
 //! The desktop `phoenix.ui.layout` binding.
 
+use std::sync::Arc;
+
+use phoenix_runtime::js::granted;
 use rquickjs::{
    Ctx,
    Exception,
@@ -20,22 +23,48 @@ use crate::layout::{
 };
 
 pub(super) fn object<'js>(ctx: &Ctx<'js>, owner: &str) -> rquickjs::Result<Object<'js>> {
+   let load = granted(ctx, owner);
+   let name = owner.to_owned();
+   object_for_load(ctx, owner, move |ctx| {
+      granted(ctx, &name)
+         .zip(load.as_ref())
+         .is_some_and(|(current, load)| Arc::ptr_eq(&current, load))
+   })
+}
+
+pub fn object_for_load<'js>(
+   ctx: &Ctx<'js>,
+   owner: &str,
+   is_current: impl Fn(&Ctx<'js>) -> bool + 'js,
+) -> rquickjs::Result<Object<'js>> {
    let owner = owner.to_owned();
    let api = Object::new(ctx.clone())?;
    api.set(
-      "set",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String, options: Object<'js>| {
-         let Some(target) = Target::parse(&name).filter(|target| target.supported()) else {
-            return Ok(None);
-         };
-         let rule = parse_rules(&ctx, &options)?;
-         let id = layout::set(&owner, target, rule);
-         let result = make_handle(&ctx, id);
-         if result.is_err() {
-            layout::release(id);
-         }
-         result.map(Some)
+      "status",
+      Function::new(ctx.clone(), |name: String| {
+         Target::parse(&name).map_or("unavailable", |_| crate::focused_stream::status())
       })?,
+   )?;
+   api.set(
+      "set",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, name: String, options: Object<'js>| {
+            let Some(target) = Target::parse(&name).filter(|_| crate::focused_stream::supported()) else {
+               return super::ui::noop_handle(&ctx);
+            };
+            let rule = parse_rules(&ctx, &options)?;
+            if !is_current(&ctx) {
+               return super::ui::noop_handle(&ctx);
+            }
+            let id = layout::set(&owner, target, rule);
+            let result = make_handle(&ctx, id);
+            if result.is_err() {
+               layout::release(id);
+            }
+            result
+         },
+      )?,
    )?;
    Ok(api)
 }
