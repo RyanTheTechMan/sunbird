@@ -7,10 +7,20 @@ use std::{
 
 use phoenix_hook::image::Image;
 
-
 use super::{
-   CodeEdit, MEMBER_STRIP_ORIGINAL, MEMBER_STRIP_RETURN, SPACER_ORIGINAL, STAGE_ORIGINAL, Sites,
-   arm_spacer, capture_member_strip, install::Transaction, overlays, place_tile, prepare,
+   CodeEdit,
+   InstallError,
+   MEMBER_STRIP_ORIGINAL,
+   MEMBER_STRIP_RETURN,
+   SPACER_ORIGINAL,
+   STAGE_ORIGINAL,
+   Sites,
+   arm_spacer,
+   capture_member_strip,
+   install::Transaction,
+   overlays,
+   place_tile,
+   prepare,
    take_viewport,
 };
 use crate::gpui::RawAnyElement;
@@ -25,12 +35,12 @@ static NAME_BOTTOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NAME_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ZOOM_LIFT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), String> {
+pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), InstallError> {
    let (target, replacement) = image
       .prepare_call(sites.tile.call_site, &[], tile_detour as *const () as usize)
       .map_err(|err| err.to_string())?;
    if target != sites.tile.entry {
-      return Err("focused stream: verified call no longer targets the tile wrapper".to_owned());
+      return Err("focused stream: verified call no longer targets the tile wrapper".into());
    }
    let tile = CodeEdit::new(image, sites.tile.call_site, replacement)?;
    let entries = [
@@ -46,17 +56,16 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Strin
       ),
    ];
    if entries.iter().any(|(site, ..)| !image.is_code(*site)) {
-      return Err("focused stream: a hook site is outside executable code".to_owned());
+      return Err("focused stream: a hook site is outside executable code".into());
    }
-   let mut transaction = Transaction::new(image);
-   for (site, shim, original) in entries {
-      original.store(transaction.hook(site, shim)?, Ordering::Release);
-   }
-   MEMBER_STRIP_RETURN.store(sites.strip.return_to, Ordering::Release);
-   TILE_ORIGINAL.store(target, Ordering::Release);
-   transaction.write(tile)?;
-   transaction.commit();
-   Ok(())
+   Transaction::run(image, |transaction| {
+      for (site, shim, original) in entries {
+         original.store(transaction.hook(site, shim)?, Ordering::Release);
+      }
+      MEMBER_STRIP_RETURN.store(sites.strip.return_to, Ordering::Release);
+      TILE_ORIGINAL.store(target, Ordering::Release);
+      transaction.write(tile)
+   })
 }
 
 // The guarded renderer already has an aligned stack. The extra space leaves

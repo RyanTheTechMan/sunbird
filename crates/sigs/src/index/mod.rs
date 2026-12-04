@@ -1184,6 +1184,7 @@ mod share_tests {
          pdata:           None,
          pointer_width:   size_of::<usize>(),
          function_starts: None,
+         mach_text_padding: None,
          data_hits:       phoenix_hook::image::DataHits::default(),
       }
    }

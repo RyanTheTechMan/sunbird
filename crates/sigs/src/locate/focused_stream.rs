@@ -558,24 +558,18 @@ pub fn verify_abi(
 /// section. Each adapter branch island occupies one 64-byte slot here.
 #[cfg(desktop_locators)]
 pub fn arm64_islands(image: &phoenix_hook::image::Image<'_>, sites: &[usize; 7]) -> Found<usize> {
-   let text = image
-      .function_starts
+   let padding = image
+      .mach_text_padding
       .as_ref()
-      .ok_or("missing Mach-O text base")?
-      .text;
-   let first_code = image
-      .segments
-      .iter()
-      .find(|segment| segment.executable)
-      .ok_or("missing Mach-O code")?
-      .addr;
-   let start = (first_code & !7)
-      .checked_sub(sites.len() * 64)
-      .filter(|&start| start > text)
       .ok_or("missing Mach-O text padding")?;
+   let span = sites.len() * 64;
+   let start = (padding.end & !7)
+      .checked_sub(span)
+      .filter(|&start| start >= padding.start)
+      .ok_or("Mach-O text padding is too small for focused call islands")?;
    let bytes = image
-      .read(start, sites.len() * 64)
-      .ok_or("missing Mach-O text padding")?;
+      .read(start, span)
+      .ok_or("unmapped Mach-O text padding")?;
    if bytes.iter().any(|&byte| byte != 0) {
       return Err("Mach-O text padding is occupied".to_owned());
    }
@@ -736,4 +730,48 @@ fn has(image: &phoenix_hook::image::Image<'_>, start: usize, len: usize, pattern
    image
       .read(start, len)
       .is_some_and(|bytes| bytes.windows(pattern.len()).any(|window| window == pattern))
+}
+
+#[cfg(all(test, desktop_locators))]
+mod padding_tests {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{Image, Segment};
+
+   use super::*;
+
+   #[test]
+   fn branch_islands_require_a_verified_clear_and_reachable_span() {
+      let padding = 0x1000..0x1200;
+      let site = 0x2000;
+      let mut image = Image {
+         path: String::new(),
+         format: Format::MachO,
+         build_id: None,
+         segments: vec![
+            Segment { addr: 0x1000, bytes: Cow::Owned(vec![0; 0x200]), executable: false, writable: false },
+            Segment { addr: site, bytes: Cow::Borrowed(&[0x1f, 0x20, 0x03, 0xd5]), executable: true, writable: false },
+         ],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         pointer_width: 8,
+         function_starts: None,
+         mach_text_padding: None,
+         data_hits: Default::default(),
+      };
+      assert!(arm64_islands(&image, &[site; 7]).is_err());
+      image.mach_text_padding = Some(0x1080..padding.end);
+      assert!(arm64_islands(&image, &[site; 7]).is_err());
+
+      image.mach_text_padding = Some(padding);
+      assert_eq!(arm64_islands(&image, &[site; 7]), Ok(0x1040));
+      image.segments[0].bytes.to_mut()[0x40] = 1;
+      assert!(arm64_islands(&image, &[site; 7]).is_err());
+      image.segments[0].bytes.to_mut()[0x40] = 0;
+
+      let distant = 0x1000_0000;
+      image.segments[1].addr = distant;
+      assert!(arm64_islands(&image, &[distant; 7]).is_err());
+   }
 }

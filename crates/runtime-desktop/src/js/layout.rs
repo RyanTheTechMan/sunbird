@@ -40,12 +40,6 @@ pub fn object_for_load<'js>(
    let owner = owner.to_owned();
    let api = Object::new(ctx.clone())?;
    api.set(
-      "status",
-      Function::new(ctx.clone(), |name: String| {
-         Target::parse(&name).map_or("unavailable", |_| crate::focused_stream::status())
-      })?,
-   )?;
-   api.set(
       "set",
       Function::new(
          ctx.clone(),
