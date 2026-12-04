@@ -4,22 +4,50 @@
 //! Linux. A locator fails closed when an ID disappears or stops identifying a
 //! unique renderer.
 
-use phoenix_hook::image::Format;
+use phoenix_hook::{arm64, image::Format};
 
 use crate::{
    Found,
-   index::{Func, Index, Isa, Native, Op},
+   index::{Func, Index, Isa, Op},
 };
 
 #[cfg(desktop_locators)]
-use iced_x86::Mnemonic;
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub struct InlinePath {
    pub spacer:    usize,
+   pub call_site: usize,
    pub entry:     usize,
    pub return_to: usize,
+}
+
+/// Where the ARM64 focused renderer keeps its fit results.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm64Fit {
+   Helper,
+   Inlined,
+}
+
+#[cfg(desktop_locators)]
+impl Arm64Fit {
+   #[must_use]
+   pub const fn stage_word(self) -> u32 {
+      match self {
+         Self::Helper => 0xbd40_3fe0,  // ldr s0, [sp, #0x3c]
+         Self::Inlined => 0xbd01_33ee, // str s14, [sp, #0x130]
+      }
+   }
+
+   #[must_use]
+   pub const fn spacer_word(self) -> u32 {
+      match self {
+         Self::Helper => 0xbd40_e7e0,  // ldr s0, [sp, #0xe4]
+         Self::Inlined => 0xbd40_2fe0, // ldr s0, [sp, #0x2c]
+      }
+   }
 }
 
 #[cfg(desktop_locators)]
@@ -89,10 +117,20 @@ pub fn member_strip_path(ix: &Index<'_>) -> Found<MemberStripPath> {
          0x48, 0x83, 0xc4, 0x10, 0x48, 0x8d, 0xbc, 0x24, 0xe0, 0, 0, 0,
          0xf3, 0x0f, 0x10, 0x44, 0x24, 0x34,
       ];
-      let body = ix.image.read(layout.start, layout.size()).ok_or("focused layout code unavailable")?;
-      let mut sites = body.windows(6 + continuation.len()).enumerate().filter_map(|(offset, op)| {
-         (op.starts_with(&[0xff, 0x15]) && op[6..] == continuation).then_some(layout.start + offset + 6)
-      });
+      let body = ix
+         .image
+         .read(layout.start, layout.size())
+         .ok_or("focused layout code unavailable")?;
+      let mut sites =
+         body
+            .windows(6 + continuation.len())
+            .enumerate()
+            .filter_map(|(offset, op)| {
+               let site = layout.start + offset;
+               (op[6..] == continuation
+                  && phoenix_hook::x86::call_target(ix.image, op, site) == Some((6, strip.start)))
+               .then_some(site + 6)
+            });
       sites.next().filter(|_| sites.next().is_none())
    } else {
       let steps = layout.steps();
@@ -114,8 +152,12 @@ pub fn inline_path(ix: &Index<'_>) -> Found<InlinePath> {
    let layout = call_layout(ix)?;
    let stage = geometry_ready(ix)?;
    let tile = call_tile_builder(ix)?.start;
+   let arm64_spacer;
    let spacer_load: &[u8] = match ix.isa {
-      Isa::Aarch64 => &[0xe0, 0xe7, 0x40, 0xbd], // ldr s0, [sp, #0xe4]
+      Isa::Aarch64 => {
+         arm64_spacer = arm64_fit(ix.image, stage)?.spacer_word().to_le_bytes();
+         &arm64_spacer
+      },
       Isa::X86_64 { win64: true } => &[0xf3, 0x0f, 0x10, 0x8d, 0xec, 0x02, 0x00, 0x00],
       Isa::X86_64 { win64: false } => &[0xf3, 0x0f, 0x10, 0x44, 0x24, 0x4c],
       _ => return Err("no inline stream adapter for this ISA".to_owned()),
@@ -133,12 +175,35 @@ pub fn inline_path(ix: &Index<'_>) -> Found<InlinePath> {
       }) {
          let Op::Call(entry) = pair[0].op else { continue };
          if leads_to_tile(ix, entry, tile) {
-            matches.push(InlinePath { spacer: spacer.at, entry, return_to: pair[1].at });
+            matches.push(InlinePath {
+               spacer: spacer.at,
+               call_site: pair[0].at,
+               entry,
+               return_to: pair[1].at,
+            });
          }
       }
    }
    match matches.as_slice() {
-      [path] => Ok(*path),
+      [path] => {
+         verify_abi(ix.image, ix.isa, stage, *path)?;
+         if ix.isa == Isa::Aarch64 {
+            let name = name_bottom(ix)?;
+            arm64_islands(
+               ix.image,
+               &[
+                  stage,
+                  path.spacer,
+                  name,
+                  zoom_lift(ix)?,
+                  name_badge_after(ix, name)?,
+                  member_strip_path(ix)?.geometry,
+                  path.call_site,
+               ],
+            )?;
+         }
+         Ok(*path)
+      },
       _ => Err(format!("primary inline stream path matched {} times", matches.len())),
    }
 }
@@ -186,10 +251,19 @@ pub fn zoom_lift(ix: &Index<'_>) -> Found<usize> {
    } else {
       lift
    };
-   let matches: Vec<_> = renderer.steps().into_iter().filter_map(|step| {
+   let arm64_overlay;
+   let renderers: &[Func<'_>] = if ix.isa == Isa::Aarch64 {
+      // Newer Apple silicon builds style the zoom panel beside the name,
+      // where Linux already does it. Validate the same native margin setter.
+      arm64_overlay = [renderer, stream_overlay(ix)?];
+      &arm64_overlay
+   } else {
+      std::slice::from_ref(&renderer)
+   };
+   let mut matches: Vec<_> = renderers.iter().flat_map(Func::steps).filter_map(|step| {
       let Op::Call(setter) = step.op else { return None };
       let is_lift = match ix.isa {
-         Isa::Aarch64 => ix.image.read_u32(step.at - 8) == Some(0x1e20_0960)
+         Isa::Aarch64 => arm64_zoom_input(ix, lift.start, &step)
             && ix.image.read_u32(setter + 0x20) == Some(0x1e26_0108)
             && ix.image.read_u32(setter + 0x24) == Some(0xd360_7d08)
             && ix.image.read_u32(setter + 0x28) == Some(0xf901_1408),
@@ -211,10 +285,33 @@ pub fn zoom_lift(ix: &Index<'_>) -> Found<usize> {
       };
       is_lift.then_some(step.at)
    }).collect();
+   matches.sort_unstable();
+   matches.dedup();
    match matches.as_slice() {
       [site] => Ok(*site),
       _ => Err(format!("stream zoom lift setter matched {} times", matches.len())),
    }
+}
+
+fn arm64_zoom_input(ix: &Index<'_>, tile: usize, step: &crate::index::Step) -> bool {
+   let image = ix.image;
+   if ix.function(step.at).is_some_and(|renderer| renderer.start == tile) {
+      return image.read_u32(step.at - 8) == Some(0x1e20_0960); // fmul s0, s11, s0
+   }
+
+   // The overlay passes its own Div in x0 and the scaled animation value in
+   // s0. The outliner moved the x0/x8 address setup to a leaf helper.
+   if image.read_u32(step.at - 12) != Some(0x1e20_0920) // fmul s0, s9, s0
+      || image.read_u32(step.at - 8) != Some(0x911d_83f6) // add x22, sp, #0x760
+   {
+      return false;
+   }
+   let site = step.at - 4;
+   let Some(branch) = image.read_u32(site) else { return false };
+   let arm64::Insn::Bl { target } = arm64::decode(branch, site) else {
+      return false;
+   };
+   arm64_words(image, target, &[0x9111_03e8, 0x911d_83e0, 0xd65f_03c0])
 }
 
 /// The name badge's bottom inset setter in the call stream overlay.
@@ -334,6 +431,11 @@ pub fn geometry_ready(ix: &Index<'_>) -> Found<usize> {
    let layout = call_layout(ix)?;
    let steps = layout.steps();
    let mut sites = Vec::new();
+   if ix.isa == Isa::Aarch64 {
+      sites.extend(steps.iter().filter_map(|step| {
+         (arm64_fit(ix.image, step.at) == Ok(Arm64Fit::Inlined)).then_some(step.at)
+      }));
+   }
    for (i, step) in steps.iter().enumerate() {
       if !matches!(step.op, Op::Imm { value: 2, .. }) {
          continue;
@@ -361,7 +463,10 @@ pub fn geometry_ready(ix: &Index<'_>) -> Found<usize> {
             if call_index + 5 != i {
                continue;
             }
-            sites.push(steps[call_index + 1].at);
+            let ready = steps[call_index + 1].at;
+            if arm64_fit(ix.image, ready) == Ok(Arm64Fit::Helper) {
+               sites.push(ready);
+            }
          },
          Isa::X86_64 { win64: true } => {
             let Some(before) = i.checked_sub(1).and_then(|j| steps.get(j)) else {
@@ -379,14 +484,8 @@ pub fn geometry_ready(ix: &Index<'_>) -> Found<usize> {
             sites.push(step.at);
          },
          Isa::X86_64 { win64: false } => {
-            // The Linux compiler inlines the five-result geometry helper.
-            // Eight consecutive scalar moves write its outputs immediately
-            // before mode 2 is selected.
-            if i < 8
-               || !steps[i - 8..i]
-                  .iter()
-                  .all(|s| matches!(s.native, Native::X86(Mnemonic::Movss)))
-            {
+            // The Linux compiler writes the fit outputs in the caller's frame.
+            if i < 8 || !linux_fit_outputs(ix.image, &steps[i - 8..i]) {
                continue;
             }
             sites.push(step.at);
@@ -401,4 +500,240 @@ pub fn geometry_ready(ix: &Index<'_>) -> Found<usize> {
          sites.len()
       )),
    }
+}
+
+#[cfg(desktop_locators)]
+fn linux_fit_outputs(image: &phoenix_hook::image::Image<'_>, steps: &[crate::index::Step]) -> bool {
+   use Register::{RSP, XMM0, XMM1, XMM2};
+
+   // (frame slot, scalar register, is store), in program order.
+   let operands = [
+      (0xa4, XMM0, true),
+      (0x48, XMM0, false),
+      (0xa8, XMM0, true),
+      (0x4c, XMM0, false),
+      (0xac, XMM0, true),
+      (0x34, XMM2, true),
+      (0xb0, XMM2, true),
+      (0xb4, XMM1, true),
+   ];
+   steps.len() == operands.len()
+      && steps
+         .iter()
+         .zip(operands)
+         .all(|(step, (slot, register, store))| {
+            let Some(bytes) = image.read(step.at, 15) else {
+               return false;
+            };
+            let insn = Decoder::with_ip(64, bytes, step.at as u64, DecoderOptions::NONE).decode();
+            let (memory, scalar) = if store { (0, 1) } else { (1, 0) };
+            insn.mnemonic() == Mnemonic::Movss
+               && insn.op_kind(memory) == OpKind::Memory
+               && insn.op_register(scalar) == register
+               && insn.memory_base() == RSP
+               && insn.memory_index() == Register::None
+               && insn.memory_displacement64() == slot
+         })
+}
+
+/// Checks the native call frame and wrapper ABI used by the adapter.
+#[cfg(desktop_locators)]
+pub fn verify_abi(
+   image: &phoenix_hook::image::Image<'_>,
+   isa: Isa,
+   stage: usize,
+   path: InlinePath,
+) -> Found<()> {
+   if stage < 0x600 || path.return_to < 0x18 {
+      return Err("focused call addresses out of range".to_owned());
+   }
+   match isa {
+      Isa::Aarch64 => verify_arm64_abi(image, stage, path),
+      Isa::X86_64 { win64 } => verify_x86_abi(image, stage, path, win64),
+      Isa::Thumb2 => Err("no focused call ABI for this ISA".to_owned()),
+   }
+}
+
+/// Verified zero padding in the mapped Mach-O header, before its first
+/// section. Each adapter branch island occupies one 64-byte slot here.
+#[cfg(desktop_locators)]
+pub fn arm64_islands(image: &phoenix_hook::image::Image<'_>, sites: &[usize; 7]) -> Found<usize> {
+   let text = image
+      .function_starts
+      .as_ref()
+      .ok_or("missing Mach-O text base")?
+      .text;
+   let first_code = image
+      .segments
+      .iter()
+      .find(|segment| segment.executable)
+      .ok_or("missing Mach-O code")?
+      .addr;
+   let start = (first_code & !7)
+      .checked_sub(sites.len() * 64)
+      .filter(|&start| start > text)
+      .ok_or("missing Mach-O text padding")?;
+   let bytes = image
+      .read(start, sites.len() * 64)
+      .ok_or("missing Mach-O text padding")?;
+   if bytes.iter().any(|&byte| byte != 0) {
+      return Err("Mach-O text padding is occupied".to_owned());
+   }
+   for (i, &site) in sites.iter().enumerate() {
+      let island = start + i * 64;
+      let word = image
+         .read_u32(site)
+         .ok_or("unmapped focused call hook site")?;
+      let resumed = if word >> 26 == 0b10_0101 {
+         let delta = i64::from(word & 0x01ff_ffff) - i64::from(word & 0x0200_0000);
+         site
+            .checked_add_signed(isize::try_from(delta * 4).map_err(|err| err.to_string())?)
+            .ok_or("invalid ARM call target")?
+      } else {
+         site + 4
+      };
+      if arm64_branch(site, island, false).is_none()
+         || arm64_branch(island + 36, resumed, false).is_none()
+      {
+         return Err("focused call is out of range of Mach-O text padding".to_owned());
+      }
+   }
+   Ok(start)
+}
+
+#[cfg(desktop_locators)]
+#[must_use]
+pub fn arm64_branch(from: usize, to: usize, link: bool) -> Option<u32> {
+   let delta = i64::try_from(to).ok()? - i64::try_from(from).ok()?;
+   if delta % 4 != 0 || !(-(1 << 27)..1 << 27).contains(&delta) {
+      return None;
+   }
+   let immediate = u32::try_from((delta / 4) & 0x03ff_ffff).ok()?;
+   Some((if link { 0x9400_0000 } else { 0x1400_0000 }) | immediate)
+}
+
+#[cfg(desktop_locators)]
+pub fn arm64_fit(image: &phoenix_hook::image::Image<'_>, stage: usize) -> Found<Arm64Fit> {
+   let word = image.read_u32(stage);
+   if word == Some(Arm64Fit::Helper.stage_word())
+      && arm64_words(image, stage - 0x20, &[0x1e27_034f, 0x9103_73e8, 0x4eaf_1de0])
+   {
+      return Ok(Arm64Fit::Helper);
+   }
+   if word == Some(Arm64Fit::Inlined.stage_word())
+      && arm64_words(image, stage - 0x14, &[
+         0x2d04_97e6, // stp s6, s5, [sp, #0x24]: fitted height and width
+         0xbd01_27e5, // str s5, [sp, #0x124]
+         0xbd01_2be6, // str s6, [sp, #0x128]
+         0xbd00_2fe7, // str s7, [sp, #0x2c]: inline spacer
+         0xbd01_2fe7, // str s7, [sp, #0x12c]
+         0xbd01_33ee, // str s14, [sp, #0x130]: member row top, also live in s14
+         0xbd01_37e0, // str s0, [sp, #0x134]: toggle top
+         0xbd40_5fe0, // ldr s0, [sp, #0x5c]: available width
+         0x1e20_2140, // fcmp s10, s0
+         0x1e29_b5a0, // fccmp s13, s9, #0, lt
+      ])
+   {
+      return Ok(Arm64Fit::Inlined);
+   }
+   Err("focused stream: unrecognized ARM64 fit outputs".to_owned())
+}
+
+fn arm64_words(image: &phoenix_hook::image::Image<'_>, start: usize, words: &[u32]) -> bool {
+   words.iter().enumerate().all(|(i, word)| image.read_u32(start + i * 4) == Some(*word))
+}
+
+#[cfg(desktop_locators)]
+fn verify_arm64_abi(
+   image: &phoenix_hook::image::Image<'_>,
+   stage: usize,
+   path: InlinePath,
+) -> Found<()> {
+   let fit = arm64_fit(image, stage)?;
+   let shape = match fit {
+      Arm64Fit::Helper => [
+         (stage - 0x1c8, 0xbd00_3fea),         // available width at sp+0x3c
+         (stage - 0x118, 0x1e20_292c),         // usable stage height in s12
+         (stage - 0x130, 0xaa15_03e0),         // focused tile in x21
+         (stage - 0x128, 0x4ea0_1c0d),         // aspect ratio in s13
+         (stage + 0x8c, 0xbd40_ebe0),          // member row top at sp+0xe8
+         (path.spacer + 0x8c, 0x9103_73e8),    // fit output at sp+0xdc
+         (path.spacer + 0x90, 0x9100_4108),    // toggle top, fit output + 0x10
+         (path.return_to - 0x18, 0xaa15_03e1), // same focused tile goes to wrapper
+         (path.entry + 0x20, 0x3901_43e3),     // byte flag from x3
+      ],
+      Arm64Fit::Inlined => [
+         (stage - 0x2b8, 0xbd00_5fea),         // available width at sp+0x5c
+         (stage - 0x1b0, 0x1e20_292d),         // usable stage height in s13, call height in s9
+         (stage - 0x1f4, 0xaa16_03e0),         // focused tile in x22
+         (stage - 0x1cc, 0x1e21_180c),         // aspect ratio in s12
+         (stage - 0xa4, 0x1e20_cc4b),          // clamped member progress in s11
+         (stage + 0xb8, 0x4eae_1dc0),          // member row reads the live top from s14
+         (path.spacer + 0xd0, 0x9104_93e8),    // fit output at sp+0x124
+         (path.return_to - 0x18, 0xaa16_03e1), // same focused tile goes to wrapper
+         (path.entry + 0x20, 0x3901_4be3),     // byte flag from x3
+      ],
+   };
+   if image.read_u32(path.spacer) != Some(fit.spacer_word())
+      || image.read_u32(path.entry) != Some(0xd102_43ff) // wrapper stack frame
+      || image.read_u32(path.entry + 0x14) != Some(0xaa02_03f5) // layout mode from x2
+      || shape.iter().any(|&(at, word)| image.read_u32(at) != Some(word))
+   {
+      return Err("focused stream: call layout ABI guard failed".to_owned());
+   }
+   if fit == Arm64Fit::Inlined && image.read_u32(path.spacer + 0xd4) != Some(0x9100_4108) {
+      return Err("focused stream: member toggle slot moved".to_owned());
+   }
+   Ok(())
+}
+
+#[cfg(desktop_locators)]
+fn verify_x86_abi(
+   image: &phoenix_hook::image::Image<'_>,
+   stage: usize,
+   path: InlinePath,
+   win64: bool,
+) -> Found<()> {
+   let geometry_guard = if win64 {
+      image.read(stage, 6) == Some(&[0x41, 0xb7, 0x02, 0x45, 0x84, 0xed][..]) // mov r15b, 2; test r13b, r13b
+      && has(image, stage - 0x500, 0x500, &[0xf3, 0x0f, 0x10, 0xbd, 0x58, 0x04, 0x00, 0x00]) // raw height -> xmm7
+      && has(image, stage - 0x500, 0x500, &[0xf3, 0x44, 0x0f, 0x10, 0x85, 0x50, 0x04, 0x00, 0x00]) // width -> xmm8
+      && has(image, stage - 0x500, 0x500, &[0xf3, 0x44, 0x0f, 0x58, 0xcf]) // usable height -> xmm9
+      && image.read(stage - 0x2b, 5) == Some(&[0x66, 0x44, 0x0f, 0x6e, 0xfe][..]) // animation sample -> xmm15
+      && image.read(stage + 0x75, 5) == Some(&[0xf3, 0x45, 0x0f, 0x5e, 0xf4][..]) // divide by aspect in xmm12
+      && image.read(stage + 0x103, 8) == Some(&[0xf3, 0x0f, 0x10, 0x8d, 0xf0, 2, 0, 0][..]) // member row top
+   } else {
+      image.read(stage, 6) == Some(&[0x41, 0xb6, 0x02, 0x45, 0x84, 0xed][..]) // mov r14b, 2; test r13b, r13b
+      && has(image, stage - 0x600, 0x600, &[0x0f, 0x29, 0x44, 0x24, 0x70]) // raw width saved
+      && has(image, stage - 0x600, 0x600, &[0xf3, 0x0f, 0x11, 0x4c, 0x24, 0x08]) // raw height saved
+      && has(image, stage - 0x600, 0x600, &[0xf3, 0x0f, 0x58, 0xc2, 0xf3, 0x0f, 0x11, 0x44, 0x24, 0x28]) // usable height
+      && image.read(stage - 0x143, 10) == Some(&[0xf3, 0x0f, 0x5d, 0xc1, 0xf3, 0x0f, 0x11, 0x44, 0x24, 0x30][..]) // save animation sample
+      && image.read(stage - 0x118, 6) == Some(&[0xf3, 0x0f, 0x5e, 0x44, 0x24, 0x10][..]) // divide by saved aspect
+      && image.read(stage - 0x4a4, 5) == Some(&[0x48, 0x89, 0x5c, 0x24, 0x38][..]) // save the focused tile
+      && image.read(stage + 0x138, 6) == Some(&[0xf3, 0x0f, 0x10, 0x44, 0x24, 0x34][..]) // member row top
+      && image.read(stage + 0x36a, 5) == Some(&[0x48, 0x8b, 0x5c, 0x24, 0x38][..]) // restore the focused tile
+   };
+   let tile_guard = if win64 {
+      image.read(path.entry, 9) == Some(&[0x55, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec][..])
+      && has(image, path.entry, 0x50, &[0xf3, 0x0f, 0x10, 0x85, 0x90, 0, 0, 0]) // Win64 stack height
+      && image.read(path.spacer + 0x11d, 7) == Some(&[0x48, 0x8d, 0x85, 0xf4, 0x02, 0, 0][..]) // member toggle y slot
+      && image.read(path.return_to - 0x10, 7) == Some(&[0x4c, 0x8b, 0x85, 0x48, 4, 0, 0][..]) // focused tile argument
+   } else {
+      image.read(path.entry, 12) == Some(&[0x55, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x68, 0x89, 0xcd][..])
+      && has(image, path.entry, 0x40, &[0x44, 0x88, 0x40, 0x12]) // fifth integer argument is a byte flag
+      && image.read(path.spacer + 0xec, 8) == Some(&[0x48, 0x8d, 0x8c, 0x24, 0xb4, 0, 0, 0][..]) // member toggle y slot
+      && image.read(path.return_to - 0x1b, 3) == Some(&[0x48, 0x89, 0xda][..]) // focused tile argument
+   };
+
+   if !geometry_guard || !tile_guard {
+      return Err("focused stream: x86 viewer ABI guard failed".to_owned());
+   }
+   Ok(())
+}
+
+#[cfg(desktop_locators)]
+fn has(image: &phoenix_hook::image::Image<'_>, start: usize, len: usize, pattern: &[u8]) -> bool {
+   image
+      .read(start, len)
+      .is_some_and(|bytes| bytes.windows(pattern.len()).any(|window| window == pattern))
 }

@@ -5,6 +5,7 @@ members  = [
   "bigger-stream-preview",
   "block-keywords",
   "blur-nsfw",
+  "call-fixes",
   "call-timer",
   "clear-urls",
   "collapse-channels",

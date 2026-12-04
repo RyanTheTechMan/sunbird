@@ -16,6 +16,7 @@ pub mod actions;
 pub mod appearance;
 pub mod completions;
 mod bindings;
+mod call_layout;
 pub mod commands;
 pub mod decorations;
 pub mod endpoint;
@@ -157,7 +158,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 22] = [
+const GRANTED: [(&str, Option<Permission>); 23] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -166,6 +167,7 @@ const GRANTED: [(&str, Option<Permission>); 22] = [
    ("settings", None),
    ("ui", None),
    ("tweaks", None),
+   ("call-layout", None),
    ("appearance", None),
    ("commands", None),
    ("regex", None),

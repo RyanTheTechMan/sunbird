@@ -335,7 +335,27 @@ impl<'a> MachOFile<'a> {
                // code, so only instruction sections count as code.
                if segment.initprot(endian).0 & macho::VM_PROT_EXECUTE.0 != 0 {
                   by_index.push(None);
-                  for section in segment.sections(endian, sections).map_err(parse)? {
+                  let sections = segment.sections(endian, sections).map_err(parse)?;
+                  if segment.name() == b"__TEXT" && segment.fileoff(endian) == 0 {
+                     let commands_end =
+                        size_of::<MachHeader64<Endianness>>() + header.sizeofcmds(endian) as usize;
+                     if let Some(first) = sections
+                        .iter()
+                        .map(|section| section.offset(endian) as usize)
+                        .min()
+                        && let Some(bytes) = data
+                           .get(commands_end..first)
+                           .filter(|bytes| !bytes.is_empty())
+                     {
+                        image.segments.push(Segment {
+                           addr: usize::try_from(vmaddr).map_err(address)? + commands_end,
+                           bytes: Cow::Borrowed(bytes),
+                           executable: false,
+                           writable: false,
+                        });
+                     }
+                  }
+                  for section in sections {
                      let start = section.offset(endian) as usize;
                      let length = usize::try_from(section.size(endian)).map_err(address)?;
                      let instructions =
