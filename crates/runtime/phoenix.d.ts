@@ -1553,7 +1553,6 @@ declare namespace Phoenix {
     /// updating a registration keeps its place. Remove or unload it to restore
     /// the previous rule. An unavailable target returns a no-op handle.
     set<K extends keyof LayoutTargets>(target: K, rule: LayoutTargets[K]): LayoutRemover<LayoutTargets[K]>;
-    status(target: keyof LayoutTargets): "ready" | "unavailable";
   }
 
   interface PageButton {

@@ -2372,6 +2372,7 @@ mod focused_stream_tests {
             pdata: None,
             pointer_width: 8,
             function_starts: None,
+            mach_text_padding: None,
             data_hits: Default::default(),
          };
          let index = Index::new(&image, isa);

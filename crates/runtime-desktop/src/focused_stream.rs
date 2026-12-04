@@ -43,14 +43,6 @@ pub fn supported() -> bool {
    READY.load(Ordering::Acquire)
 }
 
-pub fn status() -> &'static str {
-   if supported() {
-      "ready"
-   } else {
-      "unavailable"
-   }
-}
-
 pub const fn supports_image(image: &Image<'_>) -> bool {
    focused_stream::supports_platform(Isa::HOST, image.format)
 }
@@ -65,14 +57,46 @@ struct Sites {
    strip: focused_stream::MemberStripPath,
 }
 
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Result<(), String> {
+pub enum InstallError {
+   Unavailable(String),
+   IncompleteRollback(String),
+}
+
+impl From<String> for InstallError {
+   fn from(error: String) -> Self {
+      Self::Unavailable(error)
+   }
+}
+
+impl From<&str> for InstallError {
+   fn from(error: &str) -> Self {
+      error.to_owned().into()
+   }
+}
+
+pub fn install(
+   image: &Image<'static>,
+   ix: &crate::located::LazyIndex<'_>,
+) -> Result<(), InstallError> {
    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
    {
+      static INCOMPLETE_ROLLBACK: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+      let mut incomplete = INCOMPLETE_ROLLBACK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if *incomplete {
+         return Err(InstallError::IncompleteRollback(
+            "a previous focused call installation could not be rolled back".to_owned(),
+         ));
+      }
+      if supported() {
+         return Ok(());
+      }
       if !supports_image(image) {
-         return Err("no focused call adapter for this platform".to_owned());
+         return Err("no focused call adapter for this platform".into());
       }
       if !gpui::supports_push_any() {
-         return Err("focused stream: GPUI element builders unavailable".to_owned());
+         return Err("focused stream: GPUI element builders unavailable".into());
       }
       let stage = crate::located::get("focused_stream::geometry_ready_v2", || {
          focused_stream::geometry_ready(ix)
@@ -101,11 +125,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Re
          })?,
       };
       #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-      arm64::install(image, &sites)?;
+      let outcome = arm64::install(image, &sites);
       #[cfg(x86_desktop)]
-      cross_platform::install(image, &sites)?;
+      let outcome = cross_platform::install(image, &sites);
+      *incomplete = matches!(outcome, Err(InstallError::IncompleteRollback(_)));
+      outcome?;
       overlays::READY.store(true, Ordering::Release);
       READY.store(true, Ordering::Release);
+      drop(incomplete);
       log::info!(
          "focused stream: stage {stage:#x}, inline tile call {:#x}",
          sites.tile.call_site
@@ -115,7 +142,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> Re
    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop)))]
    {
       let _ = (image, ix);
-      Err("no focused call adapter for this platform".to_owned())
+      Err("no focused call adapter for this platform".into())
    }
 }
 
@@ -920,7 +947,6 @@ mod tests {
          globals.set("replaceLoad", rquickjs::Function::new(ctx.clone(), move || disable.set(2)).unwrap()).unwrap();
          let evaluate = |code: &str| ctx.eval::<(), _>(code).catch(&ctx).unwrap();
          evaluate(r"
-            if (zoom.status('call.focusedStream') !== 'unavailable') throw Error('unsupported');
             const unsupported = zoom.set('call.focusedStream', {});
             unsupported.update({});
             unsupported();

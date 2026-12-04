@@ -117,17 +117,10 @@ thread_local! {
    }) };
 }
 
-fn sync(options: Options) {
-   if let Err(error) = PLACEMENTS.with_borrow_mut(|placements| placements.sync(options.full_height))
-   {
-      write(
-         Level::Warn,
-         &format!(
-            "Call Fixes could not place the focused call layout: {}",
-            error.name()
-         ),
-      );
-   }
+fn sync(options: Options) -> Result<(), String> {
+   PLACEMENTS
+      .with_borrow_mut(|placements| placements.sync(options.full_height))
+      .map_err(|error| format!("Call Fixes could not place the focused call layout: {}", error.name()))
 }
 
 struct CallFixes;
@@ -142,11 +135,12 @@ struct CallFixes;
 )]
 impl Plugin for CallFixes {
    async fn init() -> Result<(), String> {
-      sync(Options::load());
-      Ok(())
+      sync(Options::load())
    }
 
    async fn setting_changed(_key: OptionsKey, options: Options) {
-      sync(options);
+      if let Err(error) = sync(options) {
+         write(Level::Warn, &error);
+      }
    }
 }

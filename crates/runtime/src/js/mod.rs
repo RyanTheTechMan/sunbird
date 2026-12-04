@@ -1212,6 +1212,7 @@ mod tests {
             pdata: None,
             pointer_width: 8,
             function_starts: None,
+            mach_text_padding: None,
             data_hits: Default::default(),
          },
          home: std::env::temp_dir().join(format!("phoenix-eval-{}", std::process::id())),

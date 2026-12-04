@@ -11,10 +11,20 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::focused_stream::{Arm64Fit, arm64_branch, arm64_fit, arm64_islands};
 
-
 use super::{
-   CodeEdit, MEMBER_STRIP_ORIGINAL, MEMBER_STRIP_RETURN, SPACER_ORIGINAL, STAGE_ORIGINAL, Sites,
-   arm_spacer, capture_member_strip, install::Transaction, overlays, place_tile, prepare,
+   CodeEdit,
+   InstallError,
+   MEMBER_STRIP_ORIGINAL,
+   MEMBER_STRIP_RETURN,
+   SPACER_ORIGINAL,
+   STAGE_ORIGINAL,
+   Sites,
+   arm_spacer,
+   capture_member_strip,
+   install::Transaction,
+   overlays,
+   place_tile,
+   prepare,
    take_viewport,
 };
 use crate::gpui::RawAnyElement;
@@ -36,7 +46,10 @@ static NAME_BOTTOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NAME_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ZOOM_LIFT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), String> {
+pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), InstallError> {
+   if TILE.get().is_some() {
+      return Err("focused stream: tile call already installed".into());
+   }
    let fit = arm64_fit(image, sites.stage)?;
    let (stage_shim, spacer_shim): (extern "C" fn(), extern "C" fn()) = match fit {
       Arm64Fit::Helper => (stage_shim, spacer_shim),
@@ -82,7 +95,7 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Strin
    }
 
    if call_target(image, site) != Some(sites.tile.entry) {
-      return Err("focused stream: verified call no longer targets the tile wrapper".to_owned());
+      return Err("focused stream: verified call no longer targets the tile wrapper".into());
    }
    let branch = arm64_branch(site, base + islands.len(), true)
       .ok_or("focused stream: unreachable tile island")?;
@@ -96,17 +109,17 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Strin
       .ok_or("focused stream: could not allocate tile call thunk")?;
    // SAFETY: the verified wrapper uses this signature with x8 moved first.
    let original = unsafe { std::mem::transmute::<usize, TileFn>(original) };
-   TILE
-      .set(original)
-      .map_err(|_| "focused stream: tile call already installed")?;
    MEMBER_STRIP_RETURN.store(sites.strip.return_to, Ordering::Release);
-   let mut transaction = Transaction::new(image);
-   transaction.write_islands(islands)?;
-   for patch in patches {
-      transaction.write(patch)?;
-   }
-   transaction.commit();
-   Ok(())
+   Transaction::run(image, |transaction| {
+      transaction.write_islands(islands)?;
+      for patch in patches {
+         transaction.write(patch)?;
+      }
+      // The outer installation lock prevents duplicate writers, and the
+      // renderer cannot enter until this call-through is ready.
+      TILE.set(original)
+         .map_err(|_| "focused stream: tile call already installed".to_owned())
+   })
 }
 
 fn call_target(image: &Image<'_>, site: usize) -> Option<usize> {
@@ -378,16 +391,14 @@ mod tests {
       .unwrap();
       let branch = arm64_branch(site, island, false).unwrap().to_le_bytes();
       TEST_ORIGINAL.store(island + 24, Ordering::Release);
-      let mut transaction = Transaction::new(image);
-      transaction
-         .write_islands(CodeEdit::new(image, island, code).unwrap())
-         .unwrap();
-      transaction
-         .write(CodeEdit::new(image, site, branch.to_vec()).unwrap())
-         .unwrap();
-      // SAFETY: the fixture has no inputs and only this test calls it.
-      assert_eq!(unsafe { sunbird_call_hook_test() }, 0x1234 ^ 0xface);
-      drop(transaction);
+      let outcome = Transaction::run(image, |transaction| {
+         transaction.write_islands(CodeEdit::new(image, island, code)?)?;
+         transaction.write(CodeEdit::new(image, site, branch.to_vec())?)?;
+         // SAFETY: the fixture has no inputs and only this test calls it.
+         assert_eq!(unsafe { sunbird_call_hook_test() }, 0x1234 ^ 0xface);
+         Err("exercise rollback".to_owned())
+      });
+      assert!(matches!(outcome, Err(InstallError::Unavailable(ref error)) if error == "exercise rollback"));
       assert_eq!(image.read_u32(site), Some(0xd503_201f));
    }
 }

@@ -404,11 +404,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    if focused_stream::supports_image(&image) {
-      health::record(
-         "focused_stream",
-         health::Kind::Feature,
-         focused_stream::install(&image, &ix),
-      );
+      let (kind, outcome) = match focused_stream::install(&image, &ix) {
+         Ok(()) => (health::Kind::Feature, Ok(())),
+         Err(focused_stream::InstallError::Unavailable(error)) => (health::Kind::Feature, Err(error)),
+         Err(focused_stream::InstallError::IncompleteRollback(error)) => {
+            (health::Kind::Critical, Err(error))
+         },
+      };
+      health::record("focused_stream", kind, outcome);
    }
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
