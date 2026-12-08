@@ -1,0 +1,12 @@
+[
+  {
+    "name": "call-fixes",
+    "description": "Improves desktop calls by using your full screen to zoom into shared screens",
+    "platform": [
+      "desktop"
+    ],
+    "format": "wasm",
+    "url": "https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.0.0-preview.1/call-fixes.wasm",
+    "sha256": "72ab7849cf6f6fc48f8c69698e87465328ba7b2105b98ab025354b545912ebcd"
+  }
+]
