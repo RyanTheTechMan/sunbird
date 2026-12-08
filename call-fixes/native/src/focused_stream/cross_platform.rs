@@ -9,6 +9,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::index::Index;
 
 use super::{
    CodeEdit,
@@ -30,6 +31,9 @@ use super::{
 };
 use crate::gpui::RawAnyElement;
 
+#[cfg(target_os = "windows")]
+use super::{camera, chrome};
+
 type TileFn = unsafe extern "C" fn(
    *mut RawAnyElement,
    *mut c_void,
@@ -47,7 +51,23 @@ static NAME_BOTTOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NAME_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ZOOM_LIFT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), InstallError> {
+#[cfg(target_os = "windows")]
+static CAMERA_DIMENSIONS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static CAMERA_MINIMAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static CAMERA_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "windows")]
+static CAMERA_BACKDROP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "windows")]
+static TRAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn install(
+   image: &Image<'static>, ix: &Index<'_>, sites: &Sites,
+) -> Result<(), InstallError> {
+   #[cfg(not(target_os = "windows"))]
+   let _ = ix;
    let (target, replacement) = image
       .prepare_call(sites.tile.call_site, &[], tile_detour as *const () as usize)
       .map_err(|err| err.to_string())?;
@@ -85,6 +105,51 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
    if entries.iter().any(|(site, ..)| !image.is_code(*site)) {
       return Err("focused stream: a hook site is outside executable code".into());
    }
+   #[cfg(target_os = "windows")]
+   let camera = camera::windows::Sites::resolve(image)
+      .map(|sites| {
+         let hooks: [(extern "C" fn(), Option<&AtomicUsize>); 5] = [
+            (camera_frame_shim, None),
+            (camera_dimensions_shim, Some(&CAMERA_DIMENSIONS_ORIGINAL)),
+            (camera_minimap_shim, Some(&CAMERA_MINIMAP_ORIGINAL)),
+            (camera_badge_shim, Some(&CAMERA_BADGE_ORIGINAL)),
+            (camera_backdrop_shim, Some(&CAMERA_BACKDROP_ORIGINAL)),
+         ];
+         let edits = sites.calls.into_iter().zip(hooks)
+            .map(|((site, expected), (shim, storage))| {
+               let (target, bytes) = image.prepare_call(site, &[], shim as *const () as usize)
+                  .map_err(|error| error.to_string())?;
+               if target != expected {
+                  return Err("focused call: Windows camera call target changed".to_owned());
+               }
+               if let Some(storage) = storage {
+                  storage.store(target, Ordering::Release);
+               }
+               CodeEdit::new(image, site, bytes)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+         Ok::<_, String>((sites.bind(), edits))
+      })
+      .transpose()?;
+   #[cfg(target_os = "windows")]
+   let (camera_native, camera_edits) =
+      camera.map_or_else(|| (None, Vec::new()), |(native, edits)| (Some(native), edits));
+   #[cfg(target_os = "windows")]
+   let chrome = chrome::windows::resolve(image, ix, sites.stage)
+      .map(|((site, expected), native)| {
+         let (target, bytes) = image.prepare_call(site, &[], tray_detour as *const () as usize)
+            .map_err(|error| error.to_string())?;
+         if target != expected {
+            return Err("focused call: Windows toolbar call target changed".to_owned());
+         }
+         let edit = CodeEdit::new(image, site, bytes)?;
+         TRAY_ORIGINAL.store(target, Ordering::Release);
+         Ok((native, edit))
+      })
+      .transpose()?;
+   #[cfg(target_os = "windows")]
+   let (chrome_native, chrome_edit) =
+      chrome.map_or((None, None), |(native, edit)| (Some(native), Some(edit)));
    Transaction::run(image, |transaction| {
       STAGE_ORIGINAL.store(transaction.hook(sites.stage, stage)?, Ordering::Release);
       if let Some((original, patch)) = spacer_call {
@@ -99,8 +164,27 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       }
       MEMBER_STRIP_RETURN.store(sites.strip.return_to, Ordering::Release);
       TILE_ORIGINAL.store(target, Ordering::Release);
+      #[cfg(target_os = "windows")]
+      for edit in camera_edits {
+         transaction.write(edit)?;
+      }
+      #[cfg(target_os = "windows")]
+      if let Some(edit) = chrome_edit {
+         transaction.write(edit)?;
+      }
       transaction.write(tile)
-   })
+   })?;
+   #[cfg(target_os = "windows")]
+   if let Some(chrome) = chrome_native {
+      let _ = chrome::NATIVE.set(chrome);
+      log::info!("focused call: Windows member row follows the toolbar animation");
+   }
+   #[cfg(target_os = "windows")]
+   if let Some(camera) = camera_native {
+      let _ = camera::NATIVE.set(camera);
+      log::info!("focused call: native Windows camera zoom enabled");
+   }
+   Ok(())
 }
 
 // The guarded renderer already has an aligned stack. The extra space leaves
@@ -218,6 +302,10 @@ extern "C" fn inlined_stage_shim() {
       "mov [rsp + 0x188], rax",
       "lea rax, [rsp + 0x120]",
       "mov [rsp + 0x190], rax",
+      "mov rax, [rbp + 0x5a0]",
+      "mov [rsp + 0x198], rax",
+      "mov rax, [rbp + 0x5a8]",
+      "mov [rsp + 0x1a0], rax",
       "lea r9, [rsp + 0x188]",
    );
 }
@@ -294,6 +382,83 @@ extern "C" fn zoom_lift_shim() {
    );
 }
 
+#[cfg(target_os = "windows")]
+type TrayAnimation = unsafe extern "C" fn(
+   *mut [u32; 3], *mut c_void, *mut c_void, *mut c_void,
+) -> *mut [u32; 3];
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn tray_detour(
+   output: *mut [u32; 3],
+   state: *mut c_void,
+   window: *mut c_void,
+   app: *mut c_void,
+) -> *mut [u32; 3] {
+   let original = TRAY_ORIGINAL.load(Ordering::Acquire);
+   // SAFETY: the redirected call verifies the original and output slots.
+   let original = unsafe { std::mem::transmute::<usize, TrayAnimation>(original) };
+   let result = unsafe { original(output, state, window, app) };
+   // SAFETY: the original initialized the slide at output offset +8.
+   let reveal = f32::from_bits(unsafe { output.cast::<u32>().add(2).read() });
+   // SAFETY: the tray's Window and App are still live on the UI thread.
+   unsafe { chrome::tray_reveal(window, app, reveal) };
+   result
+}
+
+#[cfg(target_os = "windows")]
+#[unsafe(naked)]
+extern "C" fn camera_frame_shim() {
+   core::arch::naked_asm!(
+      "sub rsp, 0x48",
+      "mov rax, [rsp + 0x70]", // native fifth argument, App
+      "mov [rsp + 0x20], rax",
+      "movss [rsp + 0x28], xmm7", // native horizontal pan
+      "movss [rsp + 0x30], xmm8", // native vertical pan
+      "call {capture}",
+      "add rsp, 0x48",
+      "ret",
+      capture = sym camera::capture_frame,
+   );
+}
+
+#[cfg(target_os = "windows")]
+#[unsafe(naked)]
+extern "C" fn camera_dimensions_shim() {
+   hook_frame!(
+      0x238, ""; camera::select_camera, CAMERA_DIMENSIONS_ORIGINAL,
+      "mov rcx, [rsp + 0x30]", // native user ID
+      "lea rdx, [rsp + 0x48]", // native media selector in r8
+   );
+}
+
+#[cfg(target_os = "windows")]
+#[unsafe(naked)]
+extern "C" fn camera_minimap_shim() {
+   hook_frame!(
+      0x238, ""; camera::select_camera, CAMERA_MINIMAP_ORIGINAL,
+      "mov rcx, [rsp + 0x30]",
+      "lea rdx, [rsp + 0x48]",
+   );
+}
+
+#[cfg(target_os = "windows")]
+#[unsafe(naked)]
+extern "C" fn camera_badge_shim() {
+   hook_frame!(
+      0x238, ""; camera::anchor_badge, CAMERA_BADGE_ORIGINAL,
+      "mov rcx, [rsp + 0x30]",
+   );
+}
+
+#[cfg(target_os = "windows")]
+#[unsafe(naked)]
+extern "C" fn camera_backdrop_shim() {
+   hook_frame!(
+      0x238, ""; camera::show_call_backdrop, CAMERA_BACKDROP_ORIGINAL,
+      "mov rcx, [rsp + 0x30]",
+   );
+}
+
 unsafe extern "C" fn tile_detour(
    sret: *mut RawAnyElement,
    tile: *mut c_void,
@@ -312,12 +477,28 @@ unsafe extern "C" fn tile_detour(
    let viewport = take_viewport();
    let (width, height) =
       viewport.map_or((width, height), |view| (view.rect.width, view.rect.height));
-   // SAFETY: both ABIs place the two floats and six remaining inputs in
-   // Phoenix's observed registers and stack slots.
-   let out = overlays::render_tile(viewport, || {
+   let render = |[width, height]: [f32; 2]| {
       // SAFETY: the original wrapper has this live ABI.
       unsafe { original(sret, tile, state, width, height, mode, flags, window, cx) }
-   });
+   };
+   #[cfg(target_os = "windows")]
+   {
+      let focus = camera::Focus {
+         tile: state.cast(),
+         window,
+         context: cx,
+         size: [width, height],
+         viewport,
+      };
+      // SAFETY: the verified tile wrapper supplies the live render context.
+      if unsafe { focus.render(sret, |size| { overlays::render_tile(viewport, || render(size)); }) } {
+         return sret;
+      }
+   }
+   #[cfg(not(target_os = "windows"))]
+   let out = overlays::render_tile(viewport, || render([width, height]));
+   #[cfg(target_os = "windows")]
+   let out = sret;
    if let Some(viewport) = viewport {
       // SAFETY: the builder initialized its AnyElement output.
       unsafe { place_tile(sret, viewport) };

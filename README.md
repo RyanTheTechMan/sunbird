@@ -16,10 +16,16 @@ RyanTheTechMan/sunbird
 Install **Call Fixes** from that repository. Approve native-code access if you
 trust this build, then restart Discord when Sunbird asks. Sunbird selects and
 verifies the adapter for your platform automatically and checks the catalog
-for plugin updates. **Use full call height** defaults to off.
+for plugin updates. If you installed a local preview under a different name,
+remove it before installing the catalog version, then fully quit and reopen
+Sunbird.
 
-This release targets Discord Phoenix 2498 on Apple silicon and Windows x64.
-The Windows locator checks pass. A live Windows call test is pending.
+Call Fixes adds zoom and pan to focused cameras using Discord’s screen-share
+controls. **Use full call height** defaults to off. **Lower members when call
+controls hide** defaults to on.
+
+Call Fixes 1.1.0 was tested on Discord Phoenix 2498 on Apple silicon and
+Windows x64.
 
 ## Build a release
 
@@ -35,8 +41,8 @@ From this checkout, replace the inputs below with the two final binaries:
 python3 call-fixes/package.py \
   --macos-arm64 /path/to/libcall_fixes_native.dylib \
   --windows-x64 /path/to/call_fixes_native.dll \
-  --base-url https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.0.0-preview.1 \
-  --out dist/call-fixes-v1.0.0-preview.1
+  --base-url https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.0 \
+  --out dist/call-fixes-v1.1.0
 ```
 
 Run `check-call-fixes <Discord executable>` from the native workspace to check

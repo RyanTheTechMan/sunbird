@@ -40,6 +40,11 @@ mod arm64;
 ))]
 mod cross_platform;
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
+mod camera;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
+mod chrome;
+
 static READY: AtomicBool = AtomicBool::new(false);
 static STAGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static SPACER_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -102,9 +107,9 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) -> Result<(), InstallErro
       let sites = sites(image, ix)?;
       gpui::install(ix)?;
       #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-      let outcome = arm64::install(image, &sites);
+      let outcome = arm64::install(image, ix, &sites);
       #[cfg(x86_desktop)]
-      let outcome = cross_platform::install(image, &sites);
+      let outcome = cross_platform::install(image, ix, &sites);
       *incomplete = matches!(outcome, Err(InstallError::IncompleteRollback(_)));
       outcome?;
       overlays::READY.store(true, Ordering::Release);
@@ -135,9 +140,19 @@ pub(super) fn check(image: &Image<'_>, ix: &Index<'_>, camera: bool) -> Result<(
    if camera {
       #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
       if ix.isa == Isa::Aarch64 {
-         return arm64::check_camera(image, &sites);
+         return arm64::check_camera(image, ix, &sites);
       }
-      return Err("camera zoom preview requires Apple silicon".to_owned());
+      #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
+      if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+         let camera = camera::windows::Sites::resolve(image).ok_or("unknown Windows camera ABI")?;
+         if !camera.calls.iter().all(|(call, target)| image.is_code(*call) && image.is_code(*target)) {
+            return Err("Windows camera call sites are outside executable code".to_owned());
+         }
+         chrome::windows::resolve(image, ix, sites.stage)
+            .ok_or("unknown Windows call-control slide ABI")?;
+         return Ok(());
+      }
+      return Err("unknown camera zoom ABI".to_owned());
    }
    let _ = sites;
    Ok(())
@@ -337,9 +352,12 @@ fn resolve(geometry: Geometry, rule: layout::Rule) -> Option<Rect> {
    })
 }
 
-fn resolve_rules(geometry: Geometry, rules: layout::Rules) -> Option<Viewport> {
+fn resolve_rules(geometry: Geometry, rules: layout::Rules, controls_offset: f32) -> Option<Viewport> {
    let placement = |rule: layout::Rule| {
-      let rect = resolve(geometry, rule)?;
+      let mut rect = resolve(geometry, rule)?;
+      if matches!(rule.relative_to, layout::Reference::Call) && controls_offset > 0.0 {
+         rect.height = (rect.height + controls_offset).min(geometry.call_height - rect.y);
+      }
       let resolve_inset = |inset: layout::Length| inset.resolve(rect.height).min(rect.height);
       let name = resolve_inset(rule.overlay_bottom_inset);
       let zoom = rule
@@ -424,6 +442,7 @@ fn animated_member_positions(
    geometry: Geometry,
    expanded_inset: layout::Length,
    motion: layout::MemberRowAnimation,
+   controls_offset: f32,
 ) -> Option<(f32, f32)> {
    let height = geometry.call_height;
    let progress = geometry.members_progress;
@@ -432,9 +451,23 @@ fn animated_member_positions(
    }
    let collapsed = top_from_call_bottom(height, motion.collapsed_top_from_call_bottom);
    let expanded = top_from_call_bottom(height, expanded_inset);
-   let row_top = blend(collapsed, expanded, progress.clamp(0.0, 1.0));
+   let row_top = blend(collapsed, expanded, progress.clamp(0.0, 1.0)) + controls_offset;
    let toggle_top = row_top + motion.toggle_offset_from_row_top.resolve(height);
    toggle_top.is_finite().then_some((row_top, toggle_top))
+}
+
+fn hidden_controls_offset(
+   geometry: Geometry,
+   rules: layout::Rules,
+   controls_reveal: f32,
+) -> f32 {
+   rules
+      .member_row_animation
+      .and_then(|motion| motion.hidden_controls_offset)
+      .filter(|_| controls_reveal.is_finite())
+      .map_or(0.0, |offset| {
+         offset.resolve(geometry.call_height) * (1.0 - controls_reveal.clamp(0.0, 1.0))
+      })
 }
 
 fn top_from_call_bottom(height: f32, inset: layout::Length) -> f32 {
@@ -480,27 +513,42 @@ unsafe extern "C" fn prepare(
    member_row_top: *mut f32,
    focused_tile: *const u64,
 ) {
+   // SAFETY: forwards the verified slots without changing their lifetime.
+   unsafe { prepare_with_controls(geometry, spacer, member_row_top, focused_tile, |_| 1.0) };
+}
+
+unsafe fn prepare_with_controls(
+   geometry: *const Geometry,
+   spacer: *mut f32,
+   member_row_top: *mut f32,
+   focused_tile: *const u64,
+   controls_reveal: impl FnOnce(bool) -> f32,
+) {
    let viewport = if supported() && !focused_tile.is_null() {
       // SAFETY: the shim copied all five floats to an aligned Geometry.
       let geometry = unsafe { geometry.read() };
       // SAFETY: the ABI guard verifies the live enum passed to the native
       // aspect-ratio helper and to this renderer's main tile builder.
       let target = focus_target(unsafe { focused_tile.read() });
-      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
       let target = match target {
          // SAFETY: this is the verified participant variant of the tile.
-         Some(Target::FocusedParticipant) if unsafe { arm64::has_camera(focused_tile) } => {
+         Some(Target::FocusedParticipant) if unsafe { camera::has_camera(focused_tile) } => {
             Some(Target::FocusedStream)
          },
          other => other,
       };
       target.and_then(layout::current).and_then(|rules| {
-         let mut view = resolve_rules(geometry, rules)?;
+         let animate_controls = rules.member_row_animation
+            .is_some_and(|motion| motion.hidden_controls_offset.is_some());
+         let controls_offset =
+            hidden_controls_offset(geometry, rules, controls_reveal(animate_controls));
+         let mut view = resolve_rules(geometry, rules, controls_offset)?;
          // SAFETY: this is the fit helper's output that the strip reads next.
          let mut row_top = unsafe { member_row_top.read() };
          if let Some(inset) = rules.member_row_top_from_call_bottom {
             if let Some(motion) = rules.member_row_animation {
-               if let Some((top, toggle_top)) = animated_member_positions(geometry, inset, motion) {
+               if let Some((top, toggle_top)) = animated_member_positions(geometry, inset, motion, controls_offset) {
                   // SAFETY: the row has yet to consume the verified position
                   // slot.
                   unsafe { member_row_top.write(top) };
@@ -529,7 +577,7 @@ unsafe extern "C" fn prepare(
                   .member_row_top_from_call_bottom
                   .filter(|_| rules.member_row_animation.is_some())
                   .map_or(row_top, |inset| {
-                     top_from_call_bottom(geometry.call_height, inset)
+                     top_from_call_bottom(geometry.call_height, inset) + controls_offset
                   }),
                progress: geometry.members_progress.clamp(0.0, 1.0),
                stream_aspect: geometry.stream_aspect,
@@ -648,12 +696,29 @@ unsafe extern "C" fn prepare_register_row(
    geometry: *const Geometry,
    spacer: *mut f32,
    row: *mut f32,
-   frame: *const [*mut f32; 2],
+   frame: *const [*mut f32; 4],
 ) {
-   // SAFETY: the shim initializes the two pointers in an aligned array.
-   let [focused_tile, row_register] = unsafe { frame.read() };
-   // SAFETY: all output pointers are verified slots in this renderer's frame.
-   unsafe { prepare(geometry, spacer, row, focused_tile.cast()) };
+   // SAFETY: the shim initialized the four addresses in the live frame.
+   let [tile, row_register, window, context] = unsafe { frame.read() };
+   // SAFETY: the code locator verifies these live slots in this renderer.
+   unsafe {
+      prepare_with_controls(geometry, spacer, row, tile.cast(), |enabled| {
+         #[cfg(target_os = "windows")]
+         if chrome::NATIVE.get().is_some() && !context.is_null() {
+            let app = context.cast::<*mut std::ffi::c_void>().read();
+            return chrome::focused_reveal(window.cast(), app, enabled);
+         }
+         #[cfg(not(target_os = "windows"))]
+         let _ = (window, context, enabled);
+         1.0
+      });
+   }
+   // SAFETY: the shim supplies live output and saved register slots.
+   unsafe { copy_register_row(row, row_register) };
+}
+
+#[cfg(x86_desktop)]
+unsafe fn copy_register_row(row: *mut f32, row_register: *mut f32) {
    let prepared = FRAME.try_with(|frame| matches!(frame.get(), Handoff::Prepared { .. }));
    if matches!(prepared, Ok(true)) {
       // SAFETY: the shim restores the low scalar lane from this saved register.
@@ -983,6 +1048,7 @@ mod tests {
                ..geometry
             },
             rules,
+            0.0,
          )
          .unwrap()
       };
@@ -1075,6 +1141,7 @@ mod tests {
       let motion = layout::MemberRowAnimation {
          collapsed_top_from_call_bottom: Length::Pixels(120.0),
          toggle_offset_from_row_top:     Length::Pixels(8.0),
+         hidden_controls_offset:         None,
       };
       let at = |members_progress| {
          animated_member_positions(
@@ -1084,6 +1151,7 @@ mod tests {
             },
             Length::Pixels(200.0),
             motion,
+            0.0,
          )
          .unwrap()
       };
@@ -1097,6 +1165,60 @@ mod tests {
       );
       assert_eq!(frames[..3], [frames[6], frames[5], frames[4]]);
       assert_eq!(MemberToggle::Top(frames[2].1).resolve(765.0), Some(1137.0));
+   }
+
+   #[test]
+   fn the_call_controls_slide_moves_the_members_and_reclaims_docked_height() {
+      let geometry = Geometry {
+         width:            663.0,
+         stage_height:     1009.0,
+         call_height:      1289.0,
+         members_progress: 1.0,
+         stream_aspect:    2.0,
+      };
+      let pixels = Length::Pixels;
+      let expanded = pixels(200.0);
+      let motion = layout::MemberRowAnimation {
+         collapsed_top_from_call_bottom: pixels(120.0),
+         toggle_offset_from_row_top:     pixels(8.0),
+         hidden_controls_offset:         Some(pixels(72.0)),
+      };
+      let rules = layout::Rules {
+         base: Rule {
+            relative_to:          layout::Reference::Call,
+            inset:                [pixels(0.0), pixels(0.0), expanded, pixels(0.0)],
+            overlay_bottom_inset: pixels(0.0),
+            zoom_bottom_inset:    None,
+         },
+         when_members_collapsed:          None,
+         member_row_top_from_call_bottom: Some(expanded),
+         member_row_animation:            Some(motion),
+         member_overlay_avoidance:        None,
+      };
+      for (reveal, expected) in [(1.0, 0.0), (0.5, 36.0), (0.0, 72.0), (f32::NAN, 0.0)] {
+         let offset = hidden_controls_offset(geometry, rules, reveal);
+         assert_eq!(offset, expected);
+         let (row, toggle) = animated_member_positions(geometry, expanded, motion, offset).unwrap();
+         assert_eq!((row, toggle), (1089.0 + expected, 1097.0 + expected));
+         let docked = resolve_rules(geometry, rules, offset).unwrap();
+         assert_eq!(docked.rect.height, row);
+         let full_height = layout::Rules {
+            base: Rule { inset: [pixels(0.0); 4], ..rules.base },
+            ..rules
+         };
+         assert_eq!(
+            resolve_rules(geometry, full_height, offset).unwrap().rect.height,
+            geometry.call_height,
+         );
+      }
+      let disabled = layout::Rules {
+         member_row_animation: Some(layout::MemberRowAnimation {
+            hidden_controls_offset: None,
+            ..motion
+         }),
+         ..rules
+      };
+      assert_eq!(hidden_controls_offset(geometry, disabled, 0.0), 0.0);
    }
 
    #[test]

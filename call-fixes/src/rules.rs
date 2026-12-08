@@ -51,6 +51,7 @@ pub struct Rules {
 pub struct MemberRowAnimation {
    pub collapsed_top_from_call_bottom: Length,
    pub toggle_offset_from_row_top:     Length,
+   pub hidden_controls_offset:         Option<Length>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]

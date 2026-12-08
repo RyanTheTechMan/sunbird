@@ -31,6 +31,13 @@ struct Options {
       default = false
    )]
    full_height: bool,
+   #[setting(
+      key = "lowerMembersWhenControlsHide",
+      title = "Lower members when call controls hide",
+      description = "Slide the expanded thumbnails toward the bottom as the call controls hide.",
+      default = true
+   )]
+   lower_members: bool,
 }
 
 const ZERO: Length = Length::Pixels(0.0);
@@ -46,7 +53,7 @@ fn rectangle(bottom: Length) -> Rule {
    }
 }
 
-fn member_row(base: Rule) -> Rules {
+fn member_row(base: Rule, lower_members: bool) -> Rules {
    Rules {
       base,
       when_members_collapsed: None,
@@ -54,23 +61,25 @@ fn member_row(base: Rule) -> Rules {
       member_row_animation: Some(MemberRowAnimation {
          collapsed_top_from_call_bottom: Length::Pixels(120.0),
          toggle_offset_from_row_top:     Length::Pixels(8.0),
+         hidden_controls_offset:         lower_members.then_some(CALL_CONTROLS),
       }),
       member_overlay_avoidance: None,
    }
 }
 
-fn placement(full_height: bool) -> Placement {
-   let (stream, participant) = if full_height {
-      let mut stream = member_row(rectangle(ZERO));
+fn placement(options: Options) -> Placement {
+   let row = |bottom| member_row(rectangle(bottom), options.lower_members);
+   let (stream, participant) = if options.full_height {
+      let mut stream = row(ZERO);
       stream.base.overlay_bottom_inset = CALL_CONTROLS;
       stream.base.zoom_bottom_inset = Some(ZERO);
       stream.member_overlay_avoidance = Some(MemberOverlayAvoidance {
          gap:        Length::Pixels(8.0),
          name_width: Length::Pixels(160.0),
       });
-      (stream, Some(member_row(rectangle(CALL_CONTROLS))))
+      (stream, Some(row(CALL_CONTROLS)))
    } else {
-      let mut stream = member_row(rectangle(MEMBER_STRIP));
+      let mut stream = row(MEMBER_STRIP);
       stream.when_members_collapsed = Some(rectangle(CALL_CONTROLS));
       (stream, None)
    };
@@ -113,7 +122,7 @@ enum Status {
 }
 
 fn sync(library: u32, options: Options) -> Result<(), String> {
-   let request = serde_json::to_vec(&placement(options.full_height)).map_err(|e| e.to_string())?;
+   let request = serde_json::to_vec(&placement(options)).map_err(|e| e.to_string())?;
    let reply = native::call(library, "call_fixes_place", &request)?
       .ok_or("Call Fixes adapter returned no placement status")?;
    match serde_json::from_slice(&reply).map_err(|e| e.to_string())? {
@@ -135,8 +144,8 @@ struct CallFixes;
    platform: "desktop",
    settings: Options,
    grants: [native],
-   description: "Improves desktop calls by using your full screen to zoom into shared screens",
-   version: "1.1.0-camera.11",
+   description: "Zoom into shared screens and cameras, adjust focused call height, and move member thumbnails down when call controls hide.",
+   version: "1.1.0",
    author: "RyanTheTechMan",
 )]
 impl Plugin for CallFixes {

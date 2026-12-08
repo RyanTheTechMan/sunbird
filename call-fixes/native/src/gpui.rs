@@ -119,7 +119,7 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    true
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
 pub fn push_div(parent: &mut RawDiv, child: RawDiv) {
    let mut any = std::mem::MaybeUninit::uninit();
    if BUILDERS.get().is_some() {
@@ -161,12 +161,12 @@ impl Style {
       Some(unsafe { self.ptr.add(offset).cast::<T>().read_unaligned() })
    }
 
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
    pub fn set_byte(&self, offset: usize, value: u8) {
       self.put(offset, value);
    }
 
-   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "windows", target_arch = "x86_64")))]
    pub fn clear_background(&self) {
       // The Phoenix 2498 camera locator checks the unstyled Div constructor.
       self.put(self.at.background + 4, 2u32);

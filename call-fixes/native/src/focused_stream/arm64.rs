@@ -12,6 +12,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::index::Index;
 
 use super::{
    CodeEdit,
@@ -22,11 +23,14 @@ use super::{
    STAGE_ORIGINAL,
    Sites,
    arm_spacer,
+   camera,
    capture_member_strip,
+   chrome,
    install::Transaction,
    overlays,
    place_tile,
    prepare,
+   prepare_with_controls,
    take_viewport,
 };
 use crate::{
@@ -38,15 +42,6 @@ use crate::{
       arm64_islands,
    },
 };
-
-mod camera;
-
-pub(super) unsafe fn has_camera(tile: *const u64) -> bool {
-   // SAFETY: the caller checked the participant variant. Resolving camera
-   // support verifies Phoenix's active-video flag on this build.
-   camera::NATIVE.get().is_some()
-      && unsafe { tile.cast::<u8>().add(camera::PARTICIPANT_VIDEO_FLAG).read() & 1 != 0 }
-}
 
 type TileFn = unsafe extern "C" fn(
    *mut RawAnyElement,
@@ -71,7 +66,24 @@ static CAMERA_BACKDROP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static CAMERA_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static CAMERA_MINIMAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), InstallError> {
+pub(super) fn phoenix_2498_base(image: &Image<'_>) -> Option<usize> {
+   const UUID: [u8; 16] = [
+      0x5a, 0xa0, 0xb5, 0x62, 0x1b, 0x0f, 0x33, 0xf2, 0xbc, 0xdd, 0x73, 0xe1, 0xd9, 0x6c, 0x54, 0x60,
+   ];
+   if image.build_id.as_ref()?.as_bytes() != UUID {
+      return None;
+   }
+   image.mach_text_padding.as_ref()?.end.checked_sub(0x9300)
+}
+
+static TRAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static COMPACT_TRAY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn install(
+   image: &Image<'static>,
+   ix: &Index<'_>,
+   sites: &Sites,
+) -> Result<(), InstallError> {
    if TILE.get().is_some() {
       return Err("focused stream: tile call already installed".into());
    }
@@ -114,7 +126,7 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
          .collect();
       arm64_islands(image, &addresses)
    };
-   let camera = camera::Sites::resolve(image).and_then(|sites| {
+   let camera = camera::macos::Sites::resolve(image).and_then(|sites| {
       let native = sites.bind()?;
       let [geometry, minimap] = sites.routes;
       resume_sites.extend([
@@ -125,7 +137,7 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
             sites.backdrop_slot,
             camera_backdrop_shim as extern "C" fn(),
             &CAMERA_BACKDROP_ORIGINAL,
-            Some(camera::BACKDROP_RESUME),
+            Some(camera::macos::BACKDROP_RESUME),
          ),
       ]);
       let calls = [sites.frame_slot];
@@ -137,6 +149,26 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       }
    });
    let camera_calls = camera.as_ref().map_or(&[][..], |(calls, _)| calls.as_slice());
+   let chrome = chrome::macos::resolve(image, ix, sites.stage).and_then(|([tray, compact], native)| {
+      let first = resume_sites.len();
+      let tray_sites: [ResumeSite; 2] = [
+         (tray, tray_shim, &TRAY_ORIGINAL, Some(chrome::macos::TRAY_RESUME)),
+         (
+            compact,
+            compact_tray_shim,
+            &COMPACT_TRAY_ORIGINAL,
+            Some(chrome::macos::COMPACT_TRAY_RESUME),
+         ),
+      ];
+      resume_sites.extend(tray_sites);
+      if get_padding(&resume_sites, camera_calls).is_ok() {
+         resume_sites[0].1 = chrome_stage_shim;
+         Some(native)
+      } else {
+         resume_sites.truncate(first);
+         None
+      }
+   });
    let base = get_padding(&resume_sites, camera_calls)?;
    let mut patches = Vec::with_capacity(resume_sites.len() + 1 + camera_calls.len());
    let mut islands = Vec::new();
@@ -187,6 +219,10 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
          .set(original)
          .map_err(|_| "focused stream: tile call already installed".to_owned())
    })?;
+   if let Some(chrome) = chrome {
+      let _ = chrome::NATIVE.set(chrome);
+      log::info!("focused call: member row follows the toolbar animation");
+   }
    if let Some((_, camera)) = camera {
       let _ = camera::NATIVE.set(camera);
       log::info!("focused call: native camera zoom enabled");
@@ -194,11 +230,13 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
    Ok(())
 }
 
-pub(super) fn check_camera(image: &Image<'_>, sites: &Sites) -> Result<(), String> {
-   let camera = camera::Sites::resolve(image).ok_or("unknown native camera zoom ABI")?;
+pub(super) fn check_camera(image: &Image<'_>, ix: &Index<'_>, sites: &Sites) -> Result<(), String> {
+   let camera = camera::macos::Sites::resolve(image).ok_or("unknown native camera zoom ABI")?;
    let [geometry, minimap] = camera.routes;
+   let ([tray, compact_tray], _) = chrome::macos::resolve(image, ix, sites.stage)
+      .ok_or("unknown native call-control slide ABI")?;
    arm64_islands(image, &[
-      sites.stage, sites.tile.spacer, sites.name, sites.zoom, sites.badge,
+      sites.stage, sites.tile.spacer, sites.name, sites.zoom, sites.badge, tray, compact_tray,
       sites.strip.geometry, geometry, minimap, camera.badge_slot, camera.backdrop_slot, camera.frame_slot,
       sites.tile.call_site,
    ])?;
@@ -368,6 +406,64 @@ extern "C" fn inlined_stage_shim() {
       "add x1, sp, #0x2ec", // original sp+0x2c
       "add x2, sp, #0x180", // saved s14, replayed to the row top slot
       "mov x3, x22",
+   );
+}
+
+#[unsafe(naked)]
+extern "C" fn chrome_stage_shim() {
+   hook_frame!(
+      prepare_chrome,
+      STAGE_ORIGINAL,
+      "ldr s0, [sp, #0x31c]", // original sp+0x5c
+      "str s0, [sp, #0x2a0]",
+      "str s13, [sp, #0x2a4]",
+      "str s9, [sp, #0x2a8]",
+      "str s11, [sp, #0x2ac]",
+      "str s12, [sp, #0x2b0]",
+      "add x0, sp, #0x2a0",
+      "add x1, sp, #0x2ec", // original sp+0x2c
+      "add x2, sp, #0x180", // saved s14, replayed to the row top slot
+      "mov x3, x22",
+      "mov x4, x24", // Window
+      "ldr x5, [x23]", // App from Context
+   );
+}
+
+unsafe extern "C" fn prepare_chrome(
+   geometry: *const super::Geometry,
+   spacer: *mut f32,
+   row: *mut f32,
+   tile: *const u64,
+   window: *mut c_void,
+   app: *mut c_void,
+) {
+   // SAFETY: all inputs came directly from the verified live stage frame.
+   unsafe {
+      prepare_with_controls(geometry, spacer, row, tile, |enabled| {
+         chrome::focused_reveal(window, app, enabled)
+      });
+   }
+}
+
+#[unsafe(naked)]
+extern "C" fn tray_shim() {
+   hook_frame!(
+      chrome::tray_reveal,
+      TRAY_ORIGINAL,
+      "mov x0, x25",
+      "ldr x1, [x21]",
+      "ldr s0, [sp, #0x6b8]", // native tray result at original sp+0x3f8
+   );
+}
+
+#[unsafe(naked)]
+extern "C" fn compact_tray_shim() {
+   hook_frame!(
+      chrome::tray_reveal,
+      COMPACT_TRAY_ORIGINAL,
+      "mov x0, x21",
+      "ldr x1, [x23]",
+      "fmov s0, s1",
    );
 }
 
