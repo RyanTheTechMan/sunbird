@@ -10,7 +10,7 @@ In stock Sunbird, open **Settings → Sunbird**, choose **Add Repository** in th
 plugin catalog, and paste:
 
 ```text
-https://raw.githubusercontent.com/RyanTheTechMan/sunbird/refs/heads/plugins/external.json
+RyanTheTechMan/sunbird
 ```
 
 Install **Call Fixes** from that repository. Approve native-code access if you
@@ -18,10 +18,10 @@ trust this build, then restart Discord when Sunbird asks. Sunbird selects and
 verifies the adapter for your platform automatically and checks the catalog
 for plugin updates. **Use full call height** defaults to off.
 
-The preview targets Discord Phoenix 2498 on Apple silicon and Windows x64.
+This release targets Discord Phoenix 2498 on Apple silicon and Windows x64.
 The Windows locator checks pass. A live Windows call test is pending.
 
-## Build a preview
+## Build a release
 
 Build the companions from `call-fixes/native/Cargo.toml` with Rust 1.98 and the
 lockfile. Use an Apple silicon target and a Windows x64 target. Sign the
@@ -40,7 +40,7 @@ python3 call-fixes/package.py \
 ```
 
 Run `check-call-fixes <Discord executable>` from the native workspace to check
-the adapter against an actual Phoenix binary. Attach the three binaries to a
-GitHub prerelease tagged at the source commit. Verify their public downloads
-and checksums before replacing the Call Fixes entry in the branch catalog with
-the generated `external.json` entry. Keep each release's asset URLs fixed.
+the adapter against an actual Phoenix binary. Attach the binaries and the generated `external.json` to a GitHub release
+tagged at the source commit. Verify the public asset downloads and checksums,
+then mark the release as latest and update the branch catalog. Keep each
+release's asset URLs fixed.
