@@ -1,12 +1,12 @@
 [
   {
     "name": "call-fixes",
-    "description": "Improves desktop calls by using your full screen to zoom into shared screens",
+    "description": "Zoom into shared screens and cameras, adjust focused call height, and move member thumbnails down when call controls hide.",
     "platform": [
       "desktop"
     ],
     "format": "wasm",
-    "url": "https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.0.1/call-fixes.wasm",
-    "sha256": "a40a302babc928fc91be3a85b41b712a587fe50c78df5782d1e4ee07f5366665"
+    "url": "https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.0/call-fixes.wasm",
+    "sha256": "f1f164ba76f39670c7e2634dfcb27b347a1c2e5d6bf08f4a240002efe458713f"
   }
 ]
