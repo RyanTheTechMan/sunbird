@@ -3,5 +3,10 @@
     "repo": "sunbird-tools/plugins",
     "tag": "v0.2.0",
     "sha256": "845c8cddd679526cdd1cdd4a7da6b6cd55740826a97c1ab74e1f88fbbc2b7c1b"
+  },
+  {
+    "repo": "RyanTheTechMan/sunbird",
+    "tag": "call-fixes-v1.0.1",
+    "sha256": "98520b42e9ef2980745e3c52ce3d3aad71d2ade860f42d1128262668f8f9bb45"
   }
 ]
