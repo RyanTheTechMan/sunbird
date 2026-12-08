@@ -136,7 +136,7 @@ struct CallFixes;
    settings: Options,
    grants: [native],
    description: "Improves desktop calls by using your full screen to zoom into shared screens",
-   version: "1.0.1",
+   version: "1.1.0-camera.11",
    author: "RyanTheTechMan",
 )]
 impl Plugin for CallFixes {

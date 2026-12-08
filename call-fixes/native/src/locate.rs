@@ -642,7 +642,7 @@ pub fn verify_abi(
 /// Verified zero padding in the mapped Mach-O header, before its first
 /// section. Each adapter branch island occupies one 64-byte slot here.
 #[cfg(desktop_locators)]
-pub fn arm64_islands(image: &phoenix_hook::image::Image<'_>, sites: &[usize; 7]) -> Found<usize> {
+pub fn arm64_islands(image: &phoenix_hook::image::Image<'_>, sites: &[usize]) -> Found<usize> {
    let padding = image
       .mach_text_padding
       .as_ref()

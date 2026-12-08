@@ -129,9 +129,17 @@ mod install;
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), x86_desktop))]
 use install::CodeEdit;
 
-pub(super) fn check(image: &Image<'_>, ix: &Index<'_>) -> Result<(), String> {
+pub(super) fn check(image: &Image<'_>, ix: &Index<'_>, camera: bool) -> Result<(), String> {
    gpui::resolve(ix)?;
-   sites(image, ix)?;
+   let sites = sites(image, ix)?;
+   if camera {
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      if ix.isa == Isa::Aarch64 {
+         return arm64::check_camera(image, &sites);
+      }
+      return Err("camera zoom preview requires Apple silicon".to_owned());
+   }
+   let _ = sites;
    Ok(())
 }
 
@@ -478,6 +486,14 @@ unsafe extern "C" fn prepare(
       // SAFETY: the ABI guard verifies the live enum passed to the native
       // aspect-ratio helper and to this renderer's main tile builder.
       let target = focus_target(unsafe { focused_tile.read() });
+      #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+      let target = match target {
+         // SAFETY: this is the verified participant variant of the tile.
+         Some(Target::FocusedParticipant) if unsafe { arm64::has_camera(focused_tile) } => {
+            Some(Target::FocusedStream)
+         },
+         other => other,
+      };
       target.and_then(layout::current).and_then(|rules| {
          let mut view = resolve_rules(geometry, rules)?;
          // SAFETY: this is the fit helper's output that the strip reads next.

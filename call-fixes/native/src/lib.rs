@@ -192,7 +192,7 @@ unsafe extern "C" fn call_fixes_place(
 
 /// Runs the same read-only validation as the startup adapter on an offline
 /// executable.
-pub fn check_binary(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn check_binary(path: &Path, camera: bool) -> Result<(), Box<dyn std::error::Error>> {
    let bytes = std::fs::read(path)?;
    let file = BinaryFile::parse(&path.display().to_string(), &bytes)?;
    let image = file.image();
@@ -201,7 +201,7 @@ pub fn check_binary(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
       (Machine::X86_64, Format::Pe) => Isa::X86_64 { win64: true },
       _ => return Err("no Call Fixes companion for this platform".into()),
    };
-   focused_stream::check(image, &Index::new(image, isa))?;
+   focused_stream::check(image, &Index::new(image, isa), camera)?;
    Ok(())
 }
 

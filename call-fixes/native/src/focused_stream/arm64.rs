@@ -39,6 +39,15 @@ use crate::{
    },
 };
 
+mod camera;
+
+pub(super) unsafe fn has_camera(tile: *const u64) -> bool {
+   // SAFETY: the caller checked the participant variant. Resolving camera
+   // support verifies Phoenix's active-video flag on this build.
+   camera::NATIVE.get().is_some()
+      && unsafe { tile.cast::<u8>().add(camera::PARTICIPANT_VIDEO_FLAG).read() & 1 != 0 }
+}
+
 type TileFn = unsafe extern "C" fn(
    *mut RawAnyElement,
    *mut c_void,
@@ -51,10 +60,16 @@ type TileFn = unsafe extern "C" fn(
    f32,
 );
 
+type ResumeSite = (usize, extern "C" fn(), &'static AtomicUsize, Option<u32>);
+
 static TILE: OnceLock<TileFn> = OnceLock::new();
 static NAME_BOTTOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static NAME_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static ZOOM_LIFT_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_GEOMETRY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_BACKDROP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_BADGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_MINIMAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), InstallError> {
    if TILE.get().is_some() {
@@ -65,7 +80,7 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       Arm64Fit::Helper => (stage_shim, spacer_shim),
       Arm64Fit::Inlined => (inlined_stage_shim, inlined_spacer_shim),
    };
-   let resume_sites = [
+   let native_sites = [
       (
          sites.stage,
          stage_shim,
@@ -89,9 +104,41 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       ),
    ];
    let site = sites.tile.call_site;
-   let [stage, spacer, name, zoom, badge, strip] = resume_sites.map(|(site, ..)| site);
-   let base = arm64_islands(image, &[stage, spacer, name, zoom, badge, strip, site])?;
-   let mut patches = Vec::with_capacity(resume_sites.len() + 1);
+   let mut resume_sites = native_sites.to_vec();
+   let get_padding = |frames: &[ResumeSite], camera_calls: &[usize]| {
+      let addresses: Vec<_> = frames
+         .iter()
+         .map(|&(at, ..)| at)
+         .chain(camera_calls.iter().copied())
+         .chain(std::iter::once(site))
+         .collect();
+      arm64_islands(image, &addresses)
+   };
+   let camera = camera::Sites::resolve(image).and_then(|sites| {
+      let native = sites.bind()?;
+      let [geometry, minimap] = sites.routes;
+      resume_sites.extend([
+         (geometry, camera_geometry_shim as extern "C" fn(), &CAMERA_GEOMETRY_ORIGINAL, None),
+         (minimap, camera_minimap_shim as extern "C" fn(), &CAMERA_MINIMAP_ORIGINAL, None),
+         (sites.badge_slot, camera_badge_shim as extern "C" fn(), &CAMERA_BADGE_ORIGINAL, None),
+         (
+            sites.backdrop_slot,
+            camera_backdrop_shim as extern "C" fn(),
+            &CAMERA_BACKDROP_ORIGINAL,
+            Some(camera::BACKDROP_RESUME),
+         ),
+      ]);
+      let calls = [sites.frame_slot];
+      if get_padding(&resume_sites, &calls).is_ok() {
+         Some((calls, native))
+      } else {
+         resume_sites.truncate(native_sites.len());
+         None
+      }
+   });
+   let camera_calls = camera.as_ref().map_or(&[][..], |(calls, _)| calls.as_slice());
+   let base = get_padding(&resume_sites, camera_calls)?;
+   let mut patches = Vec::with_capacity(resume_sites.len() + 1 + camera_calls.len());
    let mut islands = Vec::new();
    for (site, shim, storage, word) in resume_sites {
       let island = base + islands.len();
@@ -101,6 +148,15 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
          arm64_branch(site, island, false).ok_or("focused stream: unreachable frame island")?;
       patches.push(CodeEdit::new(image, site, branch.to_le_bytes().to_vec())?);
       islands.extend(code);
+      islands.resize(islands.len().next_multiple_of(64), 0);
+   }
+
+   for &site in camera_calls {
+      let replacement = camera_frame_shim as *const () as usize;
+      let branch = arm64_branch(site, base + islands.len(), true)
+         .ok_or("focused stream: unreachable camera call")?;
+      patches.push(CodeEdit::new(image, site, branch.to_le_bytes().to_vec())?);
+      islands.extend(phoenix_hook::arm64::sret_callee(replacement, None));
       islands.resize(islands.len().next_multiple_of(64), 0);
    }
 
@@ -130,7 +186,23 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       TILE
          .set(original)
          .map_err(|_| "focused stream: tile call already installed".to_owned())
-   })
+   })?;
+   if let Some((_, camera)) = camera {
+      let _ = camera::NATIVE.set(camera);
+      log::info!("focused call: native camera zoom enabled");
+   }
+   Ok(())
+}
+
+pub(super) fn check_camera(image: &Image<'_>, sites: &Sites) -> Result<(), String> {
+   let camera = camera::Sites::resolve(image).ok_or("unknown native camera zoom ABI")?;
+   let [geometry, minimap] = camera.routes;
+   arm64_islands(image, &[
+      sites.stage, sites.tile.spacer, sites.name, sites.zoom, sites.badge,
+      sites.strip.geometry, geometry, minimap, camera.badge_slot, camera.backdrop_slot, camera.frame_slot,
+      sites.tile.call_site,
+   ])?;
+   Ok(())
 }
 
 fn call_target(image: &Image<'_>, site: usize) -> Option<usize> {
@@ -348,6 +420,44 @@ extern "C" fn zoom_lift_shim() {
    );
 }
 
+#[unsafe(naked)]
+extern "C" fn camera_geometry_shim() {
+   hook_frame!(camera::select_camera, CAMERA_GEOMETRY_ORIGINAL, "add x1, sp, #8");
+}
+
+#[unsafe(naked)]
+extern "C" fn camera_minimap_shim() {
+   hook_frame!(camera::select_camera, CAMERA_MINIMAP_ORIGINAL, "add x1, sp, #8");
+}
+
+#[unsafe(naked)]
+extern "C" fn camera_backdrop_shim() {
+   hook_frame!(
+      camera::show_call_backdrop,
+      CAMERA_BACKDROP_ORIGINAL,
+      "add x0, sp, #0xe20" // saved frame (0x2c0) plus the native camera tile (0xb60)
+   );
+}
+
+#[unsafe(naked)]
+extern "C" fn camera_badge_shim() {
+   hook_frame!(
+      camera::anchor_badge,
+      CAMERA_BADGE_ORIGINAL,
+      "add x0, sp, #0xfd8" // saved frame (0x2c0) plus the native badge slot (0xd18)
+   );
+}
+
+#[unsafe(naked)]
+extern "C" fn camera_frame_shim() {
+   core::arch::naked_asm!(
+      "fmov s1, s9",
+      "fmov s2, s10",
+      "b {capture}",
+      capture = sym camera::capture_frame,
+   );
+}
+
 unsafe extern "C" fn tile_detour(
    sret: *mut RawAnyElement,
    tile: *mut c_void,
@@ -365,11 +475,21 @@ unsafe extern "C" fn tile_detour(
    let viewport = take_viewport();
    let (width, height) =
       viewport.map_or((width, height), |view| (view.rect.width, view.rect.height));
-   let render = || {
+   let render = |[width, height]: [f32; 2]| {
       // SAFETY: the detour has Phoenix's ABI and forwards its live arguments.
       unsafe { original(sret, tile, state, mode, flags, window, cx, width, height) };
    };
-   overlays::render_tile(viewport, render);
+   let focus = camera::Focus {
+      tile: state.cast(),
+      window,
+      context: cx,
+      size: [width, height],
+      viewport,
+   };
+   // SAFETY: the verified tile wrapper supplies the live render context.
+   if unsafe { focus.render(sret, |size| overlays::render_tile(viewport, || render(size))) } {
+      return;
+   }
    if let Some(viewport) = viewport {
       // SAFETY: the builder initialized its AnyElement output.
       unsafe { place_tile(sret, viewport) };

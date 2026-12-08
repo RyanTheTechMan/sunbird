@@ -119,6 +119,16 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    true
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn push_div(parent: &mut RawDiv, child: RawDiv) {
+   let mut any = std::mem::MaybeUninit::uninit();
+   if BUILDERS.get().is_some() {
+      write_any(child, any.as_mut_ptr());
+      // SAFETY: write_any uses the installed builder to initialize this slot.
+      push_any(parent, unsafe { any.assume_init_mut() });
+   }
+}
+
 pub fn write_any(mut parent: RawDiv, output: *mut RawAnyElement) {
    if let Some(builders) = BUILDERS.get() {
       // SAFETY: the focused call wrapper supplies the native return slot.
@@ -149,6 +159,17 @@ impl Style {
       }
       // SAFETY: the field fits the borrowed style.
       Some(unsafe { self.ptr.add(offset).cast::<T>().read_unaligned() })
+   }
+
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   pub fn set_byte(&self, offset: usize, value: u8) {
+      self.put(offset, value);
+   }
+
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   pub fn clear_background(&self) {
+      // The Phoenix 2498 camera locator checks the unstyled Div constructor.
+      self.put(self.at.background + 4, 2u32);
    }
 
    pub fn byte(&self, offset: usize) -> Option<u8> {
