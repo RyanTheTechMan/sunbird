@@ -861,12 +861,7 @@ fn verify_windows_inlined_tile(
    let good = spacer > stage
       && call > spacer
       && path.return_to == call + 5
-      && image.read(spacer - 7, 12)
-         == Some(
-            &[
-               0x48, 0x8D, 0x8D, 0xE0, 2, 0, 0, 0x41, 0x0F, 0x28, 0xC8, 0xE8,
-            ][..],
-         )
+      && windows_inlined_spacer_call(image, spacer).is_ok()
       && image.read(call - 29, 29)
          == Some(
             &[
@@ -890,6 +885,29 @@ fn verify_windows_inlined_tile(
       .ok_or_else(|| "focused stream: inlined Windows viewer ABI changed".to_owned())
 }
 
+pub fn windows_inlined_spacer_call(
+   image: &phoenix_hook::image::Image<'_>,
+   spacer: usize,
+) -> Found<(usize, usize)> {
+   let call = spacer.checked_add(4);
+   let start = spacer.checked_sub(7);
+   start
+      .and_then(|start| image.read(start, 16))
+      .zip(call)
+      .and_then(|(bytes, call)| {
+         // lea rcx, [rbp + 0x2e0]; movaps xmm1, xmm8; call rel32
+         let [0x48, 0x8D, 0x8D, 0xE0, 2, 0, 0, 0x41, 0x0F, 0x28, 0xC8, 0xE8, ..] = bytes
+         else {
+            return None;
+         };
+         let (5, target) = phoenix_hook::x86::call_target(image, &bytes[11..], call)? else {
+            return None;
+         };
+         image.is_code(target).then_some((call, target))
+      })
+      .ok_or_else(|| "focused stream: inlined Windows spacer call changed".to_owned())
+}
+
 #[cfg(desktop_locators)]
 fn has(image: &phoenix_hook::image::Image<'_>, start: usize, len: usize, pattern: &[u8]) -> bool {
    image
@@ -898,7 +916,7 @@ fn has(image: &phoenix_hook::image::Image<'_>, start: usize, len: usize, pattern
 }
 
 #[cfg(all(test, desktop_locators))]
-mod padding_tests {
+mod tests {
    use std::borrow::Cow;
 
    use phoenix_hook::image::{
@@ -907,6 +925,43 @@ mod padding_tests {
    };
 
    use super::*;
+
+   #[test]
+   fn inlined_windows_spacer_requires_the_original_argument_setup_and_direct_call() {
+      let start = 0x1000;
+      let spacer = start + 7;
+      let mut image = Image {
+         path:              String::new(),
+         format:            Format::Pe,
+         build_id:          None,
+         segments:          vec![Segment {
+            addr:       start,
+            bytes:      Cow::Borrowed(&[
+               0x48, 0x8D, 0x8D, 0xE0, 2, 0, 0, 0x41, 0x0F, 0x28, 0xC8, 0xE8, 1, 0, 0, 0, 0x90,
+               0xC3,
+            ]),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr:      None,
+         arm_exidx:         None,
+         pdata:             None,
+         pointer_width:     8,
+         function_starts:   None,
+         mach_text_padding: None,
+         data_hits:         Default::default(),
+      };
+      assert_eq!(
+         windows_inlined_spacer_call(&image, spacer),
+         Ok((start + 11, start + 17))
+      );
+      assert!(windows_inlined_spacer_call(&image, spacer + 1).is_err());
+      image.segments[0].bytes.to_mut()[12] = 0x20;
+      assert!(windows_inlined_spacer_call(&image, spacer).is_err());
+      image.segments[0].bytes.to_mut()[12] = 1;
+      image.segments[0].bytes.to_mut()[10] = 0xC9;
+      assert!(windows_inlined_spacer_call(&image, spacer).is_err());
+   }
 
    #[test]
    fn branch_islands_require_a_verified_clear_and_reachable_span() {

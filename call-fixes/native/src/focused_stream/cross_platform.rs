@@ -56,20 +56,23 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
    }
    let tile = CodeEdit::new(image, sites.tile.call_site, replacement)?;
    let inlined = crate::locate::windows_inlined_fit(image, sites.stage);
-   let (stage, spacer) = if inlined {
-      (
-         inlined_stage_shim as extern "C" fn(),
-         inlined_spacer_shim as extern "C" fn(),
-      )
+   let spacer_call = if inlined {
+      // The stage hook overwrites part of an instruction. ShadowHook would
+      // then decode those leftover bytes when scanning this same renderer
+      // for the spacer hook. Redirect its verified call without rescanning.
+      let (site, expected) = crate::locate::windows_inlined_spacer_call(image, sites.tile.spacer)?;
+      let (target, bytes) = image
+         .prepare_call(site, &[], inlined_spacer_shim as *const () as usize)
+         .map_err(|err| err.to_string())?;
+      if target != expected {
+         return Err("focused stream: verified spacer call target changed".into());
+      }
+      Some((target, CodeEdit::new(image, site, bytes)?))
    } else {
-      (
-         stage_shim as extern "C" fn(),
-         spacer_shim as extern "C" fn(),
-      )
+      None
    };
-   let entries = [
-      (sites.stage, stage, &STAGE_ORIGINAL),
-      (sites.tile.spacer, spacer, &SPACER_ORIGINAL),
+   let stage: extern "C" fn() = if inlined { inlined_stage_shim } else { stage_shim };
+   let entries: [(usize, extern "C" fn(), &AtomicUsize); 4] = [
       (sites.name, name_bottom_shim, &NAME_BOTTOM_ORIGINAL),
       (sites.zoom, zoom_lift_shim, &ZOOM_LIFT_ORIGINAL),
       (sites.badge, name_badge_shim, &NAME_BADGE_ORIGINAL),
@@ -83,6 +86,14 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
       return Err("focused stream: a hook site is outside executable code".into());
    }
    Transaction::run(image, |transaction| {
+      STAGE_ORIGINAL.store(transaction.hook(sites.stage, stage)?, Ordering::Release);
+      if let Some((original, patch)) = spacer_call {
+         SPACER_ORIGINAL.store(original, Ordering::Release);
+         transaction.write(patch)?;
+      } else {
+         let original = transaction.hook(sites.tile.spacer, spacer_shim)?;
+         SPACER_ORIGINAL.store(original, Ordering::Release);
+      }
       for (site, shim, original) in entries {
          original.store(transaction.hook(site, shim)?, Ordering::Release);
       }
@@ -96,8 +107,11 @@ pub(super) fn install(image: &Image<'static>, sites: &Sites) -> Result<(), Insta
 // the SysV red zone untouched and supplies Win64's 32-byte shadow space.
 macro_rules! hook_frame {
    ($invoke:path, $original:path, $($capture:literal),+ $(,)?) => {
+      hook_frame!(0x230, ""; $invoke, $original, $($capture),+)
+   };
+   ($frame:literal, $finish:literal; $invoke:path, $original:path, $($capture:literal),+ $(,)?) => {
       core::arch::naked_asm!(
-         "lea rsp, [rsp - 0x230]",
+         "lea rsp, [rsp - {frame}]",
          "mov [rsp + 0x20], rax",
          "mov [rsp + 0x28], rcx",
          "mov [rsp + 0x30], rdx",
@@ -155,8 +169,10 @@ macro_rules! hook_frame {
          "mov r9, [rsp + 0x50]",
          "mov r10, [rsp + 0x58]",
          "mov r11, [rsp + 0x60]",
-         "lea rsp, [rsp + 0x230]",
+         "lea rsp, [rsp + {frame}]",
+         $finish,
          "jmp qword ptr [rip + {original}]",
+         frame = const $frame,
          invoke = sym $invoke,
          original = sym $original,
       )
@@ -208,8 +224,10 @@ extern "C" fn inlined_stage_shim() {
 
 #[unsafe(naked)]
 extern "C" fn inlined_spacer_shim() {
+   // The redirected call already pushed its return address. Align the stack
+   // for the callback, then pass the updated spacer in XMM1 to the original.
    hook_frame!(
-      arm_register_spacer,
+      0x238, "movaps xmm1, xmm8"; arm_register_spacer,
       SPACER_ORIGINAL,
       "lea rcx, [rbp + 0x3f8]",
       "lea rdx, [rbp + 0x400]",
