@@ -6,7 +6,7 @@
       "desktop"
     ],
     "format": "wasm",
-    "url": "https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.0/call-fixes.wasm",
-    "sha256": "f1f164ba76f39670c7e2634dfcb27b347a1c2e5d6bf08f4a240002efe458713f"
+    "url": "https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.1/call-fixes.wasm",
+    "sha256": "914d18240c62b0100ac6b59c5c41058f970bffe683a10bdfd9faed4e4bcc1917"
   }
 ]
