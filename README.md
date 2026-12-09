@@ -24,8 +24,8 @@ Call Fixes adds zoom and pan to focused cameras using Discord’s screen-share
 controls. **Use full call height** defaults to off. **Lower members when call
 controls hide** defaults to on.
 
-Call Fixes 1.1.0 was tested on Discord Phoenix 2498 on Apple silicon and
-Windows x64.
+Call Fixes 1.1.1 supports Discord Phoenix 2498 on Apple silicon and Windows
+x64.
 
 ## Build a release
 
@@ -41,8 +41,8 @@ From this checkout, replace the inputs below with the two final binaries:
 python3 call-fixes/package.py \
   --macos-arm64 /path/to/libcall_fixes_native.dylib \
   --windows-x64 /path/to/call_fixes_native.dll \
-  --base-url https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.0 \
-  --out dist/call-fixes-v1.1.0
+  --base-url https://github.com/RyanTheTechMan/sunbird/releases/download/call-fixes-v1.1.1 \
+  --out dist/call-fixes-v1.1.1
 ```
 
 Run `check-call-fixes <Discord executable>` from the native workspace to check

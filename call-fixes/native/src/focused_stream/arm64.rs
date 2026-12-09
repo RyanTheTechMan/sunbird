@@ -26,6 +26,7 @@ use super::{
    camera,
    capture_member_strip,
    chrome,
+   commit_viewport,
    install::Transaction,
    overlays,
    place_tile,
@@ -470,11 +471,18 @@ extern "C" fn compact_tray_shim() {
 #[unsafe(naked)]
 extern "C" fn inlined_spacer_shim() {
    hook_frame!(
-      arm_spacer,
+      arm_scaled_spacer,
       SPACER_ORIGINAL,
       "add x0, sp, #0x2ec",
-      "add x1, sp, #0x3f4"
+      "add x1, sp, #0x3f4",
+      "fmov s0, s13", // native width factor
+      "ldr s1, [sp, #0x2e0]", // native height factor at original sp+0x20
    );
+}
+
+unsafe extern "C" fn arm_scaled_spacer(spacer: *mut f32, toggle: *mut f32, x: f32, y: f32) {
+   // SAFETY: the shim passes the verified native outputs and scale factors.
+   unsafe { commit_viewport(spacer, toggle, [x, y]) };
 }
 
 #[unsafe(naked)]
@@ -523,7 +531,7 @@ extern "C" fn camera_geometry_shim() {
 
 #[unsafe(naked)]
 extern "C" fn camera_minimap_shim() {
-   hook_frame!(camera::select_camera, CAMERA_MINIMAP_ORIGINAL, "add x1, sp, #8");
+   hook_frame!(camera::select_camera_minimap, CAMERA_MINIMAP_ORIGINAL, "add x1, sp, #8");
 }
 
 #[unsafe(naked)]

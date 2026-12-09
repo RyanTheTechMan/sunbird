@@ -241,10 +241,7 @@ impl OverlayAvoidance {
          return None;
       }
       let scale = row.height / 112.0;
-      // Phoenix uses a 120px minimap, capped at a 32:9 aspect ratio, and
-      // a 32px controls row with an 8px gap. Both share the same right edge.
-      let width = (self.stream_aspect.min(32.0 / 9.0) * 120.0).max(64.0) * scale;
-      let height = 160.0 * scale;
+      let [width, height] = zoom_panel_size(self.stream_aspect, scale);
       let padding = 12.0 * scale;
       Some(Rect {
          x: tile.x + tile.width - padding - width,
@@ -263,6 +260,12 @@ impl OverlayAvoidance {
       // the rendered text while retaining the original name.
       Some((zoom.x - name.x - gap).max(0.0))
    }
+}
+
+fn zoom_panel_size(aspect: f32, scale: f32) -> [f32; 2] {
+   // Phoenix uses a 120px minimap, capped at a 32:9 aspect ratio, and
+   // a 32px controls row with an 8px gap. Both share the same right edge.
+   [(aspect.min(32.0 / 9.0) * 120.0).max(64.0) * scale, 160.0 * scale]
 }
 
 fn overlap(start: f32, length: f32, other_start: f32, other_length: f32) -> bool {
@@ -331,8 +334,41 @@ enum Handoff {
    Prepared {
       spacer:   *mut f32,
       viewport: Viewport,
+      strip:    Option<MemberStrip>,
    },
    Armed(Viewport),
+}
+
+#[derive(Clone, Copy)]
+struct MemberStrip {
+   count: usize,
+   pinned: usize,
+   sizes: [f32; 3],
+}
+
+impl Viewport {
+   fn into_render_pixels(mut self, [x, y]: [f32; 2], strip: Option<MemberStrip>) -> Self {
+      self.rect.x *= x;
+      self.rect.y *= y;
+      self.rect.width *= x;
+      self.rect.height *= y;
+      self.stage_width *= x;
+      self.overlay_bottom_inset *= y;
+      self.zoom_lift.custom_pixels *= y;
+      if let Some(avoid) = &mut self.overlay_avoidance
+         && let Some(strip) = strip
+      {
+         // The member tile renderer has already converted the tile sizes.
+         avoid.strip = member_strip_rect(
+            self.stage_width,
+            avoid.expanded_top * y,
+            strip.count,
+            strip.pinned,
+            strip.sizes,
+         );
+      }
+      self
+   }
 }
 
 thread_local! {
@@ -591,7 +627,7 @@ unsafe fn prepare_with_controls(
    };
    let _ = FRAME.try_with(|frame| {
       frame.set(viewport.map_or(Handoff::Idle, |viewport| {
-         Handoff::Prepared { spacer, viewport }
+         Handoff::Prepared { spacer, viewport, strip: None }
       }));
    });
 }
@@ -610,21 +646,18 @@ unsafe extern "C" fn capture_member_strip(
    let _ = FRAME.try_with(|frame| {
       if let Handoff::Prepared {
          spacer,
-         mut viewport,
+         viewport,
+         ..
       } = frame.get()
-         && let Some(mut overlay) = viewport.overlay_avoidance
+         && viewport.overlay_avoidance.is_some()
       {
          // SAFETY: the checked shim copied three initialized dimension floats.
          let sizes = unsafe { dimensions.read() };
-         overlay.strip = member_strip_rect(
-            viewport.stage_width,
-            overlay.expanded_top,
-            count,
-            pinned,
-            sizes,
-         );
-         viewport.overlay_avoidance = Some(overlay);
-         frame.set(Handoff::Prepared { spacer, viewport });
+         frame.set(Handoff::Prepared {
+            spacer,
+            viewport,
+            strip: Some(MemberStrip { count, pinned, sizes }),
+         });
       }
    });
 }
@@ -667,12 +700,19 @@ fn member_strip_rect(
 /// Only the verified main tile path can commit the prepared viewport. Match
 /// the live spacer slot so an unrelated or incomplete render cannot arm it.
 unsafe extern "C" fn arm_spacer(spacer: *mut f32, member_toggle_top: *mut f32) {
+   // SAFETY: the scale-free adapter passes the same verified output slots.
+   unsafe { commit_viewport(spacer, member_toggle_top, [1.0; 2]) };
+}
+
+unsafe fn commit_viewport(spacer: *mut f32, member_toggle_top: *mut f32, scale: [f32; 2]) {
    let _ = FRAME.try_with(|frame| {
       if let Handoff::Prepared {
          spacer: expected,
          viewport,
+         strip,
       } = frame.take()
          && expected == spacer
+         && scale.into_iter().all(|axis| (0.25..=4.0).contains(&axis))
       {
          // SAFETY: the shim is at the verified load from this live slot.
          unsafe { spacer.write(viewport.rect.y) };
@@ -686,7 +726,9 @@ unsafe extern "C" fn arm_spacer(spacer: *mut f32, member_toggle_top: *mut f32) {
                unsafe { member_toggle_top.write(top) };
             }
          }
-         frame.set(Handoff::Armed(viewport));
+         // The spacer and toggle consumers apply the conversion themselves.
+         // The inline tile and its overlays take already-converted pixels.
+         frame.set(Handoff::Armed(viewport.into_render_pixels(scale, strip)));
       }
    });
 }
@@ -731,10 +773,11 @@ unsafe extern "C" fn arm_register_spacer(
    spacer: *mut f32,
    toggle: *mut f32,
    spacer_register: *mut f32,
+   scale: *const [f32; 2],
 ) {
-   // SAFETY: the pointers address the original guarded frame and saved
-   // register.
-   unsafe { arm_spacer(spacer, toggle) };
+   // SAFETY: the pointers address the guarded frame, register, and copied
+   // factors used by the native inline tile call.
+   unsafe { commit_viewport(spacer, toggle, scale.read()) };
    let armed = FRAME.try_with(|frame| matches!(frame.get(), Handoff::Armed(_)));
    if matches!(armed, Ok(true)) {
       // SAFETY: the matching inlined spacer is still live.
@@ -1316,6 +1359,7 @@ mod tests {
             frame.set(Handoff::Prepared {
                spacer: spacer_ptr,
                viewport,
+               strip: None,
             })
          })
       };
@@ -1333,5 +1377,56 @@ mod tests {
       assert_eq!(member_toggle_top, 90.0);
       assert_eq!(take_viewport().unwrap().rect, viewport.rect);
       assert!(take_viewport().is_none());
+
+      stage();
+      // SAFETY: the prepared frame still references these same output slots.
+      unsafe { commit_viewport(&raw mut spacer, &raw mut member_toggle_top, [0.9, 1.25]) };
+      assert_eq!(spacer, 20.0);
+      assert_eq!(member_toggle_top, 130.0);
+      let rendered = take_viewport().unwrap();
+      assert_eq!(rendered.stage_width, 720.0);
+      assert_eq!(rendered.rect.width, 720.0);
+      assert_eq!(rendered.rect.height, 750.0);
+      assert_eq!(rendered.rect.y, 25.0);
+
+      stage();
+      // SAFETY: these are still the same live test slots.
+      unsafe { commit_viewport(&raw mut spacer, &raw mut member_toggle_top, [f32::NAN, 1.0]) };
+      assert_eq!(member_toggle_top, 130.0);
+      assert!(take_viewport().is_none());
+   }
+
+   #[test]
+   fn scaled_overlays_keep_native_member_dimensions() {
+      let pixels = Length::Pixels;
+      let view = Viewport {
+         rect:                 Rect { x: 0.0, y: 0.0, width: 600.0, height: 800.0 },
+         stage_width:          600.0,
+         wrap_tile:            false,
+         overlay_bottom_inset: 72.0,
+         zoom_lift:            ZoomLift::target(Some(40.0)),
+         member_toggle:        MemberToggle::Shift(0.0),
+         overlay_avoidance:    Some(OverlayAvoidance {
+            options: layout::MemberOverlayAvoidance { gap: pixels(8.0), name_width: pixels(160.0) },
+            expanded_top: 640.0,
+            progress: 1.0,
+            stream_aspect: 16.0 / 9.0,
+            strip: None,
+         }),
+      };
+      for scale in [0.9, 1.0, 1.25] {
+         let dims = [195.0, 112.0, 195.0].map(|size| size * scale);
+         let view = view.into_render_pixels([scale; 2], Some(MemberStrip { count: 3, pinned: 0, sizes: dims }));
+         let overlap = view.overlay_avoidance.unwrap();
+         let row = overlap.strip.unwrap();
+         assert_eq!(row.y, 640.0 * scale);
+         assert_eq!(row.height, dims[1]);
+         assert!(row.x > 0.0);
+         assert_eq!(view.overlay_bottom_inset, 72.0 * scale);
+         assert_eq!(view.zoom_lift.apply(20.0), 40.0 * scale);
+         let zoom = overlap.zoom(view.rect, view.overlay_bottom_inset, 0.0).unwrap();
+         let bottom = overlap.place(zoom).y + zoom.height;
+         assert!((bottom - (row.y - 8.0)).abs() < 0.001);
+      }
    }
 }

@@ -13,7 +13,9 @@ use crate::{
    layout::{self, Target},
 };
 
-use super::{Viewport, focus_target};
+use super::{OverlayAvoidance, Rect, Viewport, focus_target, zoom_panel_size};
+
+const CONTROLS_INSET: f32 = 8.0;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "arm64/camera.rs"]
@@ -85,6 +87,7 @@ pub(super) static NATIVE: OnceLock<Native> = OnceLock::new();
 thread_local! {
    static SOURCE: Cell<Option<u64>> = const { Cell::new(None) };
    static TRANSFORM: Cell<Option<ZoomTransform>> = const { Cell::new(None) };
+   static MINIMAP_VISIBLE: Cell<bool> = const { Cell::new(false) };
    static TILE_STYLE: Cell<Option<TileStyle>> = const { Cell::new(None) };
    static FOCUSED_MODEL: RefCell<Option<OwnedModel>> = const { RefCell::new(None) };
 }
@@ -157,6 +160,7 @@ impl Models {
 struct CameraSource {
    previous_id: Option<u64>,
    previous_transform: Option<ZoomTransform>,
+   previous_minimap_visible: bool,
 }
 
 impl CameraSource {
@@ -164,6 +168,7 @@ impl CameraSource {
       Self {
          previous_id: SOURCE.replace(Some(id)),
          previous_transform: TRANSFORM.take(),
+         previous_minimap_visible: MINIMAP_VISIBLE.take(),
       }
    }
 }
@@ -172,15 +177,24 @@ impl Drop for CameraSource {
    fn drop(&mut self) {
       SOURCE.set(self.previous_id);
       TRANSFORM.set(self.previous_transform);
+      MINIMAP_VISIBLE.set(self.previous_minimap_visible);
    }
 }
 
-/// The native minimap calls select screenshare with w1 = 1. Only the
-/// synthetic camera component with the active user ID selects camera.
+/// The native zoom renderers request a screen share. Only the synthetic
+/// camera component with the active user ID selects the camera feed.
 pub(super) unsafe extern "C" fn select_camera(id: u64, selector: *mut u64) {
    if SOURCE.get() == Some(id) {
       // SAFETY: the platform shim supplies the saved selector slot.
       unsafe { selector.write(0) };
+   }
+}
+
+pub(super) unsafe extern "C" fn select_camera_minimap(id: u64, selector: *mut u64) {
+   if SOURCE.get() == Some(id) {
+      MINIMAP_VISIBLE.set(true);
+      // SAFETY: the minimap shim supplies the same saved selector slot.
+      unsafe { select_camera(id, selector) };
    }
 }
 
@@ -196,12 +210,39 @@ struct CameraView {
    key: CameraKey,
    size: [f32; 2],
    origin: [f32; 2],
+   aspect: f32,
 }
 
 struct ZoomUi {
    input: RawAnyElement,
    controls: RawAnyElement,
    transform: Option<ZoomTransform>,
+   minimap_visible: bool,
+}
+
+fn controls_lift(
+   tile: Rect,
+   avoid: OverlayAvoidance,
+   bottom: f32,
+   aspect: f32,
+   expanded: bool,
+) -> f32 {
+   let Some(row) = avoid.strip else { return 0.0 };
+   let scale = row.height / 112.0;
+   let [width, height] = if expanded {
+      let [width, height] = zoom_panel_size(aspect, 1.0);
+      // The native panel has 4px padding and an 80px minimum controls row.
+      [(width.max(80.0) + 8.0) * scale, (height + 8.0) * scale]
+   } else {
+      [32.0 * scale; 2]
+   };
+   let panel = Rect {
+      x: tile.x + tile.width - CONTROLS_INSET - width,
+      y: tile.y + tile.height - bottom - height,
+      width,
+      height,
+   };
+   panel.y - avoid.place(panel).y
 }
 
 #[derive(Clone, Copy)]
@@ -321,13 +362,16 @@ impl Focus {
          }
       });
       let toolbar_inset = self.viewport.map_or(0.0, |view| view.overlay_bottom_inset);
+      let bottom = toolbar_inset + camera.origin[1] + CONTROLS_INSET;
+      let lift = self.viewport.map_or(0.0, |view| {
+         view.overlay_avoidance.map_or(0.0, |avoid| {
+            controls_lift(view.rect, avoid, bottom, camera.aspect, ui.minimap_visible)
+         })
+      });
       gpui::style_div(&mut controls_layer, |style| {
          style.set_byte(style.at.position, ABSOLUTE);
-         style.length(style.at.inset[1], gpui_px(8.0));
-         style.length(
-            style.at.inset[2],
-            gpui_px(toolbar_inset + camera.origin[1] + 8.0),
-         );
+         style.length(style.at.inset[1], gpui_px(CONTROLS_INSET));
+         style.length(style.at.inset[2], gpui_px(bottom + lift));
       });
       set_frame(&mut input_layer, camera.origin, camera.size);
       let crop = picture.as_ref().map(|(crop, _)| *crop);
@@ -404,6 +448,7 @@ impl Focus {
             key,
             size,
             origin: [(width - size[0]) * 0.5, (height - size[1]) * 0.5],
+            aspect,
          },
       ))
    }
@@ -518,6 +563,7 @@ impl Native {
             input: picture_any.assume_init(),
             controls: controls_any.assume_init(),
             transform: TRANSFORM.take(),
+            minimap_visible: MINIMAP_VISIBLE.get(),
          }
       }
    }
@@ -535,6 +581,66 @@ const _: () = {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   const TILE: Rect = Rect {
+      x: 7.0,
+      y: 13.0,
+      width: 600.0,
+      height: 800.0,
+   };
+
+   fn member_row(right: f32, top: f32, progress: f32) -> OverlayAvoidance {
+      OverlayAvoidance {
+         options: layout::MemberOverlayAvoidance {
+            gap: layout::Length::Pixels(8.0),
+            name_width: layout::Length::Pixels(160.0),
+         },
+         expanded_top: top,
+         progress,
+         stream_aspect: 1.0,
+         strip: Some(Rect {
+            x: 20.0,
+            y: top,
+            width: right - 20.0,
+            height: 112.0,
+         }),
+      }
+   }
+
+   #[test]
+   fn controls_lift_only_when_the_native_footprint_overlaps_the_row() {
+      // The right edge is 599. Portrait needs 88px and the 4:3 panel
+      // needs 168px. The compact button always needs 32px.
+      for (aspect, expanded, panel_left) in [
+         (9.0 / 16.0, false, 567.0),
+         (4.0 / 3.0, false, 567.0),
+         (9.0 / 16.0, true, 511.0),
+         (4.0 / 3.0, true, 431.0),
+      ] {
+         let place = |row_right, row_top| {
+            controls_lift(TILE, member_row(row_right, row_top, 1.0), 80.0, aspect, expanded)
+         };
+         assert_eq!(place(panel_left - 1.0, 720.0), 0.0);
+         assert_eq!(place(panel_left, 720.0), 0.0);
+         assert_eq!(place(panel_left + 1.0, 720.0), 21.0);
+         assert_eq!(place(panel_left + 1.0, 733.0), 0.0);
+         assert_eq!(place(panel_left + 1.0, 734.0), 0.0);
+         assert_eq!(place(panel_left + 1.0, 732.0), 9.0);
+      }
+   }
+
+   #[test]
+   fn expanded_panel_follows_member_and_toolbar_animation() {
+      let frames = [0.0, 0.25, 0.5, 0.75, 1.0];
+      for progress in frames.into_iter().chain(frames.into_iter().rev()) {
+         let bottom = |row_top| {
+            733.0 - controls_lift(TILE, member_row(575.0, row_top, progress), 80.0, 0.5625, true)
+         };
+         assert_eq!(bottom(680.0), 733.0 - 61.0 * progress);
+         assert_eq!(bottom(720.0), 733.0 - 21.0 * progress);
+         assert_eq!(bottom(752.0), 733.0);
+      }
+   }
 
    #[test]
    fn camera_crop_centers_zoom_and_clamps_pan_to_the_edges() {
@@ -581,6 +687,7 @@ mod tests {
          },
          size: [600.0, 1000.0],
          origin: [100.0, 0.0],
+         aspect: 0.6,
       };
       let crop = CameraCrop::from_zoom(
          viewport,
@@ -659,18 +766,33 @@ mod tests {
          unsafe { select_camera(id, &raw mut selector) };
          selector
       };
+      let minimap = |id| {
+         let mut selector = 1;
+         // SAFETY: the selector lives for the duration of the callback.
+         unsafe { select_camera_minimap(id, &raw mut selector) };
+         selector
+      };
       assert_eq!(select(10, 1), 1);
+      assert_eq!(minimap(10), 1);
+      assert!(!MINIMAP_VISIBLE.get());
       {
          let _scope = CameraSource::enter(10);
          assert_eq!(select(10, 1), 0);
          assert_eq!(select(11, 1), 1);
+         assert_eq!(minimap(11), 1);
+         assert!(!MINIMAP_VISIBLE.get());
+         assert_eq!(minimap(10), 0);
+         assert!(MINIMAP_VISIBLE.get());
          {
             let _nested = CameraSource::enter(11);
+            assert!(!MINIMAP_VISIBLE.get());
             assert_eq!(select(10, 1), 1);
             assert_eq!(select(11, 1), 0);
          }
          assert_eq!(select(10, 1), 0);
+         assert!(MINIMAP_VISIBLE.get());
       }
       assert_eq!(select(10, 1), 1);
+      assert!(!MINIMAP_VISIBLE.get());
    }
 }

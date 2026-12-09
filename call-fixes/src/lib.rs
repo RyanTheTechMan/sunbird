@@ -145,7 +145,7 @@ struct CallFixes;
    settings: Options,
    grants: [native],
    description: "Zoom into shared screens and cameras, adjust focused call height, and move member thumbnails down when call controls hide.",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "RyanTheTechMan",
 )]
 impl Plugin for CallFixes {

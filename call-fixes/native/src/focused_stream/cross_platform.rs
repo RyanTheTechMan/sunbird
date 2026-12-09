@@ -320,6 +320,10 @@ extern "C" fn inlined_spacer_shim() {
       "lea rcx, [rbp + 0x3f8]",
       "lea rdx, [rbp + 0x400]",
       "lea r8, [rsp + 0xf0]",
+      "movss [rsp + 0x170], xmm9",
+      "mov eax, [rbp + 0x42c]",
+      "mov [rsp + 0x174], eax",
+      "lea r9, [rsp + 0x170]",
    );
 }
 
@@ -435,7 +439,7 @@ extern "C" fn camera_dimensions_shim() {
 #[unsafe(naked)]
 extern "C" fn camera_minimap_shim() {
    hook_frame!(
-      0x238, ""; camera::select_camera, CAMERA_MINIMAP_ORIGINAL,
+      0x238, ""; camera::select_camera_minimap, CAMERA_MINIMAP_ORIGINAL,
       "mov rcx, [rsp + 0x30]",
       "lea rdx, [rsp + 0x48]",
    );

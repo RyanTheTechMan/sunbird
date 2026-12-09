@@ -774,6 +774,17 @@ fn verify_arm64_abi(
    if fit == Arm64Fit::Inlined && image.read_u32(path.spacer + 0xD4) != Some(0x9100_4108) {
       return Err("focused stream: member toggle slot moved".to_owned());
    }
+   if fit == Arm64Fit::Inlined
+      && !arm64_words(image, path.call_site - 0x30, &[
+         0x2D44_83E1, // load unscaled width and height
+         0x1E25_4000, // round width down
+         0x1E2D_0800, // multiply width by s13
+         0xBD40_23E2, // load height factor from sp+0x20
+         0x1E22_0821, // multiply height by that factor
+      ])
+   {
+      return Err("focused stream: ARM64 tile scale inputs changed".to_owned());
+   }
    Ok(())
 }
 
@@ -862,6 +873,10 @@ fn verify_windows_inlined_tile(
       && call > spacer
       && path.return_to == call + 5
       && windows_inlined_spacer_call(image, spacer).is_ok()
+      && image.read(call - 0x4f, 14) == Some(&[
+         0xF3, 0x45, 0x0F, 0x59, 0xD1, // multiply width by xmm9
+         0xF3, 0x44, 0x0F, 0x59, 0xA5, 0x2C, 0x04, 0, 0, // multiply height by [rbp+0x42c]
+      ])
       && image.read(call - 29, 29)
          == Some(
             &[
