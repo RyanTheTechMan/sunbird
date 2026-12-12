@@ -74,6 +74,15 @@ fn text_log(api: Api, level: u32, message: &str) {
    unsafe { (api.log)(api.context, level, message.as_ptr(), message.len()) };
 }
 
+fn discord_executable(name: &str, windows: bool) -> bool {
+   if windows {
+      name.eq_ignore_ascii_case("Discord.exe")
+         || name.eq_ignore_ascii_case("DiscordDevelopment.exe")
+   } else {
+      name.eq_ignore_ascii_case("Discord")
+   }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sunbird_native_early(api: *const Api) -> i32 {
    let Some(api) = (unsafe { read_api(api) }) else {
@@ -97,11 +106,8 @@ fn install(api: Api) -> Result<(), String> {
    let image = images
       .into_iter()
       .find(|image| {
-         image.file_name().eq_ignore_ascii_case(if cfg!(windows) {
-            "Discord.exe"
-         } else {
-            "Discord"
-         }) && focused_stream::supports_image(image)
+         discord_executable(image.file_name(), cfg!(windows))
+            && focused_stream::supports_image(image)
       })
       .ok_or("Call Fixes does not recognize this Discord executable")?;
    let image = Box::leak(Box::new(image));
@@ -235,6 +241,15 @@ mod lifecycle_tests {
          member_overlay_avoidance:        None,
       },
    };
+
+   #[test]
+   fn recognizes_the_windows_development_executable() {
+      assert!(discord_executable("Discord.exe", true));
+      assert!(discord_executable("DISCORDDevelopment.exe", true));
+      assert!(!discord_executable("Discord Development Helper.exe", true));
+      assert!(discord_executable("Discord", false));
+      assert!(!discord_executable("DiscordDevelopment.exe", false));
+   }
 
    #[test]
    fn first_load_requests_restart_and_unload_only_clears_its_placement() {

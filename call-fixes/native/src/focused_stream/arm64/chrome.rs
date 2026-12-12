@@ -77,6 +77,6 @@ pub(in crate::focused_stream) fn resolve(
       return None;
    }
    // SAFETY: the build ID and instruction guards verify the App method.
-   let native = unsafe { Native::from_address(notify) };
+   let native = unsafe { Native::from_address(notify, STACK_PTR, STACK_LEN) };
    Some(([base + 0x0342_45A4, base + 0x0342_40E4], native))
 }

@@ -29,12 +29,12 @@ const STACK_PTR: usize = 0x29d8;
 const STACK_LEN: usize = 0x29e0;
 
 impl Native {
-   unsafe fn from_address(notify: usize) -> Self {
+   unsafe fn from_address(notify: usize, stack_ptr: usize, stack_len: usize) -> Self {
       Self {
          // SAFETY: the platform locator verifies the App method and stack.
          notify: unsafe { std::mem::transmute::<usize, Notify>(notify) },
-         stack_ptr: STACK_PTR,
-         stack_len: STACK_LEN,
+         stack_ptr,
+         stack_len,
       }
    }
 }

@@ -1,4 +1,4 @@
-//! Windows x64's verified Phoenix 2498 camera render entry points.
+//! Windows x64's verified camera render entry points.
 
 use phoenix_hook::image::{Format, Image};
 
@@ -29,18 +29,15 @@ pub(in crate::focused_stream) fn base(image: &Image<'_>) -> Option<usize> {
 impl Sites {
    pub fn resolve(image: &Image<'_>) -> Option<Self> {
       let base = base(image)?;
+      Self::for_2498(image, base).or_else(|| Self::for_2653(image, base))
+   }
+
+   fn for_2498(image: &Image<'_>, base: usize) -> Option<Self> {
       let bytes = |rva, expected: &[u8]| {
-         let at = base + rva;
-         (image.is_code(at) && image.read(at, expected.len()) == Some(expected)).then_some(at)
+         guarded_code(image, base + rva, expected)
       };
       let call = |rva, expected: &[u8], target_rva| {
-         let at = bytes(rva, expected)? + expected.len();
-         if image.read(at, 1)? != [0xe8] {
-            return None;
-         }
-         let displacement = i32::from_le_bytes(image.read(at + 1, 4)?.try_into().ok()?);
-         let target = (at + 5).checked_add_signed(displacement as isize)?;
-         (target == base + target_rva && image.is_code(target)).then_some((at, target))
+         guarded_call(image, base + rva, expected, base + target_rva)
       };
       // Participant record: ready camera, user ID, and media selector zero.
       call(0x066E_785C, &[0x80, 0x7a, 0x13, 0, 0x74, 0x11, 0x48, 0x8b, 0x52, 8,
@@ -73,15 +70,76 @@ impl Sites {
          bytes(0x0672_134C, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54])?,
       ];
       let into_any = bytes(0x0CF2_EC00, &[0xe9, 0xab, 0x38, 0x42, 0xf3])?;
+      Some(Self::new([frame, dimensions, minimap, badge, backdrop], functions, into_any))
+   }
+
+   fn for_2653(image: &Image<'_>, base: usize) -> Option<Self> {
+      let bytes = |rva, expected: &[u8]| guarded_code(image, base + rva, expected);
+      let call = |rva, expected: &[u8], target_rva| {
+         guarded_call(image, base + rva, expected, base + target_rva)
+      };
+      // The development executable retains the participant record, native
+      // media selectors and the two pan lanes. The Divs occupy new slots.
+      call(0x0591_FBE5, &[0x80, 0x7a, 0x13, 0, 0x74, 0x11, 0x48, 0x8b, 0x52, 8,
+         0x48, 0x89, 0xf1, 0x45, 0x31, 0xc0], 0x0590_9B10)?;
+      bytes(0x059C_7B44, &[0x0f, 0x28, 0xf8])?;
+      bytes(0x059C_7BAA, &[0x44, 0x0f, 0x28, 0xc0])?;
+      bytes(0x0590_F80E, &[0x48, 0x83, 0x26, 0])?;
+      let frame = call(0x059C_7BD5, &[0x48, 0x89, 0x74, 0x24, 0x20, 0x48, 0x89, 0xf9,
+         0x41, 0xb0, 1, 0x41, 0x0f, 0x28, 0xd9], 0x0590_F712)?;
+      let dimensions = call(0x0595_5B68, &[0x48, 0x8b, 0x50, 0x20, 0x48, 0x8d, 0x4d,
+         0xc0, 0x41, 0xb0, 1, 0x49, 0x89, 0xf1], 0x0590_9B10)?;
+      let minimap = call(0x0595_5F0D, &[0x41, 0xb0, 1, 0x41, 0xb1, 1], 0x0570_AE82)?;
+      let badge = call(0x0576_C9E9, &[0x48, 0x8d, 0x8d, 0xc0, 2, 0, 0, 0x48, 0x8d,
+         0x95, 0xf0, 0x0c, 0, 0], 0x0C7A_41C0)?;
+      call(0x0599_633B, &[0x48, 0x8d, 0x95, 0x60, 7, 0, 0], 0x0576_2ACD)?;
+      let backdrop = call(0x0599_637A, &[0x48, 0x8d, 0x8d, 0x60, 7, 0, 0, 0x48, 0x8d,
+         0x95, 0x50, 0x0d, 0, 0, 0x4c, 0x8d, 0x8d, 0, 5, 0, 0], 0x0577_269E)?;
+      let functions = [
+         frame.1,
+         dimensions.1,
+         call(0x0599_26CA, &[0x48, 0x8d, 0x4d, 0x30], 0x0000_9DB9)?.1,
+         call(0x0599_26E2, &[0x48, 0x8d, 0x8d, 0x50, 0x0d, 0, 0, 0x6a, 0x0b, 0x41,
+            0x58, 0x48, 0x8d, 0x5d, 0x30, 0x49, 0x89, 0xd9], 0x056E_07C8)?.1,
+         call(0x0599_2701, &[0x48, 0x89, 0x5c, 0x24, 0x20, 0x48, 0x8d, 0x8d, 0x60, 7, 0, 0,
+            0x4c, 0x8d, 0x85, 0x50, 0x0d, 0, 0, 0x4c, 0x89, 0xe2, 0x49, 0x89, 0xf9],
+            0x0569_7B08)?.1,
+         call(0x0595_5F2E, &[0x48, 0x8d, 0x8d, 0x88, 6, 0, 0, 0x48, 0x89, 0xf2],
+            0x09E1_D030)?.1,
+         call(0x0595_6AFB, &[0x48, 0x8d, 0x8d, 0x90, 7, 0, 0], 0x0003_1B64)?.1,
+         bytes(0x059C_769C, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54])?,
+         call(0x057C_D08A, &[0x48, 0x89, 0xf1], 0x0595_59AF)?.1,
+      ];
+      let into_any = call(0x057C_D092, &[0x48, 0x89, 0xd9, 0x48, 0x89, 0xf2], 0x0C7A_3250)?.1;
+      bytes(0x0C7A_3250, &[0xe9, 0x0b, 0xac, 0xeb, 0xff])?;
+      Some(Self::new([frame, dimensions, minimap, badge, backdrop], functions, into_any))
+   }
+
+   fn new(calls: [(usize, usize); 5], functions: [usize; 9], into_any: usize) -> Self {
       let _ = (functions, into_any);
-      Some(Self {
-         calls: [frame, dimensions, minimap, badge, backdrop],
+      Self {
+         calls,
          #[cfg(target_os = "windows")]
          functions,
          #[cfg(target_os = "windows")]
          into_any,
-      })
+      }
    }
+}
+
+fn guarded_code(image: &Image<'_>, at: usize, expected: &[u8]) -> Option<usize> {
+   (image.is_code(at) && image.read(at, expected.len()) == Some(expected)).then_some(at)
+}
+
+fn guarded_call(image: &Image<'_>, at: usize, prefix: &[u8], expected: usize) -> Option<(usize, usize)> {
+   let site = guarded_code(image, at, prefix)? + prefix.len();
+   let bytes = image.read(site, 5)?;
+   if bytes[0] != 0xe8 {
+      return None;
+   }
+   let displacement = i32::from_le_bytes(bytes[1..].try_into().ok()?);
+   let target = (site + 5).checked_add_signed(displacement as isize)?;
+   (target == expected && image.is_code(target)).then_some((site, target))
 }
 
 #[cfg(target_os = "windows")]
